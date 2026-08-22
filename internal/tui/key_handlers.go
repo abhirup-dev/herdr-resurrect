@@ -138,12 +138,20 @@ func (m *model) handleConfirmationKey(msg tea.KeyMsg) keyResult {
 			model, cmd := m.execArchive()
 			return handled(model, cmd)
 		}
+		if m.confirm == "relaunch-current" {
+			model, cmd := m.execCurrentRelaunch()
+			return handled(model, cmd)
+		}
 		model, cmd := m.execRestore()
 		return handled(model, cmd)
 	case "esc", "q", "h":
+		wasCurrentRelaunch := m.confirm == "relaunch-current"
 		m.archivePreview = false
 		m.archiveScroll = 0
 		m.confirm = ""
+		if wasCurrentRelaunch {
+			m.currentRelaunch = nil
+		}
 		if m.stopCurrentMode && m.archivePreSaved {
 			return handled(m, tea.Quit)
 		}
@@ -446,6 +454,10 @@ func (m *model) handleGlobalKey(msg tea.KeyMsg) keyResult {
 				}
 			}
 			m.syncPlanList()
+		}
+	case "R":
+		if m.mode == viewSessions {
+			return handled(m, m.reviewCurrentRelaunch())
 		}
 	case "p":
 		if m.mode == viewPlan && m.plan != nil {

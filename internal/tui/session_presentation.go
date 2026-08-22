@@ -44,9 +44,11 @@ func sessionActivityDescription(row sessionRow, width int) string {
 		if row.liveAgents >= 0 {
 			agents, workspaces = row.liveAgents, row.liveWorkspaces
 		}
-		current := styCurrentActivity.Render(fmt.Sprintf("current %d %s, %d %s",
-			agents, plural(agents, "agent"), workspaces, plural(workspaces, "space")))
-		primary += styDim.Render(" · ") + current
+		if agents > 0 || workspaces > 0 {
+			current := styCurrentActivity.Render(fmt.Sprintf("current %d %s, %d %s",
+				agents, plural(agents, "agent"), workspaces, plural(workspaces, "space")))
+			primary += styDim.Render(" · ") + current
+		}
 	}
 	if row.activity.ArchivedAgents == 0 {
 		return primary

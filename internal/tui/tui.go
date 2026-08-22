@@ -138,6 +138,7 @@ type model struct {
 	previewScroll                int
 	confirm                      string
 	confirmScroll                int
+	currentRelaunch              *manifest.Pane
 	cur                          *sessionRow
 	curSnap                      string
 	plan                         *planData
@@ -156,6 +157,11 @@ type refreshedMsg struct {
 
 type plannerLiveMsg struct {
 	live *manifest.Snapshot
+	err  error
+}
+
+type currentRelaunchMsg struct {
+	pane manifest.Pane
 	err  error
 }
 
@@ -311,11 +317,15 @@ func (m *model) loadSessions() error {
 	}
 	entries, _ := os.ReadDir(manifest.DefaultRoot())
 	for _, e := range entries {
-		if !e.IsDir() || seen[e.Name()] {
+		if !e.IsDir() || !archiveSessionName(e.Name()) || seen[e.Name()] {
 			continue
 		}
 		sess = append(sess, capture.SessionInfo{Name: e.Name()})
 	}
+	currentSession := invokingSessionName()
+	sort.SliceStable(sess, func(i, j int) bool {
+		return sess[i].Name == currentSession && sess[j].Name != currentSession
+	})
 	m.sessions = nil
 	now := time.Now()
 	for i := range sess {
@@ -349,6 +359,10 @@ func (m *model) loadSessions() error {
 		m.sessions = append(m.sessions, row)
 	}
 	return nil
+}
+
+func archiveSessionName(name string) bool {
+	return name != "" && !strings.HasPrefix(name, ".")
 }
 
 func (m *model) refreshSessions() {
@@ -476,6 +490,13 @@ func loadPlanCmd(session, snapPath string) tea.Cmd {
 	}
 }
 
+func loadCurrentRelaunchCmd(session, paneID string) tea.Cmd {
+	return func() tea.Msg {
+		pane, err := resume.CurrentPane(session, paneID)
+		return currentRelaunchMsg{pane: pane, err: err}
+	}
+}
+
 func captureSessionsCmd(sessions []string, name string, paneIDs []string) tea.Cmd {
 	targets := append([]string(nil), sessions...)
 	selectedPanes := append([]string(nil), paneIDs...)
@@ -516,8 +537,9 @@ func captureSessionsCmd(sessions []string, name string, paneIDs []string) tea.Cm
 // ---- list sync ---------------------------------------------------------
 
 type sessionItem struct {
-	row   sessionRow
-	width int
+	row     sessionRow
+	width   int
+	current bool
 }
 
 func (i sessionItem) Title() string {
@@ -528,7 +550,11 @@ func (i sessionItem) Title() string {
 	case i.row.running:
 		badge = styOK.Render("running")
 	}
-	return fmt.Sprintf("%s  %s", i.row.name, badge)
+	name := i.row.name
+	if i.current {
+		name = styTitle.Render("CURRENT SESSION") + styDim.Render(" · ") + name
+	}
+	return fmt.Sprintf("%s  %s", name, badge)
 }
 func (i sessionItem) Description() string {
 	return sessionActivityDescription(i.row, i.width)
@@ -588,8 +614,9 @@ func (m *model) syncSessionList() {
 	width := m.sessList.Width()
 	m.sessList.SetDelegate(newSessionDelegate(sessionRowsWrap(m.sessions, width)))
 	items := make([]list.Item, 0, len(m.sessions))
+	currentSession := invokingSessionName()
 	for _, s := range m.sessions {
-		items = append(items, sessionItem{row: s, width: width})
+		items = append(items, sessionItem{row: s, width: width, current: s.name == currentSession})
 	}
 	m.sessList.SetItems(items)
 }
@@ -607,6 +634,10 @@ func invokingSessionName() string {
 		return "default"
 	}
 	return ""
+}
+
+func invokingPaneID() string {
+	return strings.TrimSpace(os.Getenv("HERDR_PANE_ID"))
 }
 
 func (m *model) selectInvokingSession() {
@@ -1415,6 +1446,9 @@ func (m *model) title() string {
 	if m.confirm == "restore" && (m.mode == viewSnapshots || m.mode == viewInspect) {
 		return base + styDim.Render("  › "+m.cur.name+" › review additive restoration")
 	}
+	if m.confirm == "relaunch-current" {
+		return base + styDim.Render("  › current agent › confirm relaunch")
+	}
 	switch m.mode {
 	case viewSessions:
 		return base + styDim.Render("  › sessions")
@@ -1473,6 +1507,9 @@ func (m *model) footer() string {
 	if m.confirm == "restore" {
 		return renderHints(hintItem{"j/k", "scroll"}, hintItem{"y", "confirm restoration"}, hintItem{"esc", "cancel"})
 	}
+	if m.confirm == "relaunch-current" {
+		return renderHints(hintItem{"y", "relaunch current agent"}, hintItem{"esc", "keep agent running"})
+	}
 	if m.confirm == "archive" {
 		preview := hintItem{"p", "preview full session"}
 		if m.archivePreview {
@@ -1486,7 +1523,7 @@ func (m *model) footer() string {
 	switch m.mode {
 	case viewSessions:
 		return renderHints(
-			hintItem{"enter/l", "open"}, hintItem{"j/k", "move"}, hintItem{"c", "capture"},
+			hintItem{"enter/l", "open"}, hintItem{"j/k", "move"}, hintItem{"R", "relaunch current"}, hintItem{"c", "capture"},
 			hintItem{"C", "all sessions"}, hintItem{"x", "capture & stop"}, hintItem{"/", "filter"}, hintItem{"q", "quit"},
 		)
 	case viewSnapshots:
@@ -1530,7 +1567,33 @@ func (m *model) footer() string {
 	}
 }
 
+func (m *model) currentRelaunchConfirmationBody() string {
+	if m.currentRelaunch == nil {
+		return styBad.Render("Current agent is unavailable; refresh and review again.")
+	}
+	pane := m.currentRelaunch
+	label := pane.Name
+	if label == "" {
+		label = pane.Key
+	}
+	body := styTitle.Render("CURRENT AGENT") + "\n\n" +
+		icon(pane.Agent, pane.Title) + " " + label + styDim.Render(" · "+pane.Agent)
+	if settledCurrentAgent(pane.State) {
+		return body + "\n\n" + styOK.Render("Current agent is idle — relaunch is safe.") + "\n" +
+			styDim.Render("It will exit, recapture its launch state, and resume in this same pane.")
+	}
+	return body + "\n\n" + styBad.Render("Current agent is "+pane.State+" — relaunch will stop it.") + "\n" +
+		styDim.Render("Confirm only if interrupting its current work is intended.")
+}
+
+func settledCurrentAgent(state string) bool {
+	return state == "idle" || state == "done"
+}
+
 func (m *model) confirmationBody() string {
+	if m.confirm == "relaunch-current" {
+		return m.currentRelaunchConfirmationBody()
+	}
 	if m.confirm == "restore" && (m.mode == viewSnapshots || m.mode == viewInspect) {
 		return m.restorationConfirmationBody()
 	}
@@ -1670,6 +1733,18 @@ func (m *model) Update(msg tea.Msg) (tea.Model, tea.Cmd) {
 			return m, cmd
 		}
 		return m, nil
+	case currentRelaunchMsg:
+		m.spinning = false
+		if msg.err != nil {
+			m.currentRelaunch = nil
+			m.note = "current-agent relaunch unavailable: " + msg.err.Error()
+			return m, nil
+		}
+		m.currentRelaunch = &msg.pane
+		m.note = ""
+		m.confirm = "relaunch-current"
+		m.confirmScroll = 0
+		return m, nil
 	case planMsg:
 		m.spinning, m.plan, m.err = false, msg.pd, msg.err
 		m.syncPlanList()
@@ -1791,6 +1866,18 @@ func (m *model) Update(msg tea.Msg) (tea.Model, tea.Cmd) {
 	return m, cmd
 }
 
+func (m *model) reviewCurrentRelaunch() tea.Cmd {
+	session, paneID := invokingSessionName(), invokingPaneID()
+	if session == "" || paneID == "" {
+		m.note = "current-agent relaunch requires an invoking Herdr pane"
+		return nil
+	}
+	m.spinning = true
+	m.currentRelaunch = nil
+	m.note = "reading current agent launch state…"
+	return tea.Batch(loadCurrentRelaunchCmd(session, paneID), m.spin.Tick)
+}
+
 func (m *model) reviewRestoration() {
 	if m.spinning || m.live == nil {
 		m.note = "wait for a current live topology before restoring"
@@ -1884,6 +1971,30 @@ func (m *model) back() (tea.Model, tea.Cmd) {
 		m.mode, m.cur = viewSessions, nil
 	}
 	return m, nil
+}
+
+func (m *model) execCurrentRelaunch() (tea.Model, tea.Cmd) {
+	if m.currentRelaunch == nil {
+		m.confirm = ""
+		m.note = "current agent is no longer available"
+		return m, nil
+	}
+	session, paneID := invokingSessionName(), invokingPaneID()
+	if session == "" || paneID == "" {
+		m.confirm = ""
+		m.note = "current-agent relaunch requires an invoking Herdr pane"
+		return m, nil
+	}
+	expected := *m.currentRelaunch
+	m.confirm = ""
+	m.currentRelaunch = nil
+	m.spinning = true
+	m.note = "relaunching current agent…"
+	apply := func() tea.Msg {
+		err := resume.RelaunchCurrentPane(session, paneID, expected)
+		return refreshedMsg{err: err, note: "current agent relaunched"}
+	}
+	return m, tea.Batch(apply, m.spin.Tick)
 }
 
 func (m *model) execRestore() (tea.Model, tea.Cmd) {
