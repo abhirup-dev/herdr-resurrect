@@ -19,14 +19,14 @@ func TestLaunchPathsResolveTakenAgentName(t *testing.T) {
 		{
 			name: "legacy additive launch",
 			run: func(pane manifest.Pane) error {
-				_, err := launchPane("test", "anchor", PanePlan{Manifest: pane, Fresh: true}, "claude")
+				_, err := launchPane("test", "anchor", PanePlan{Manifest: pane, Fresh: true})
 				return err
 			},
 		},
 		{
 			name: "compiled additive launch",
 			run: func(pane manifest.Pane) error {
-				return launchInPane("test", "existing-pane", pane)
+				return launchInPane("test", "existing-pane", pane, pane.Cwd)
 			},
 		},
 	} {
@@ -81,11 +81,16 @@ func TestApplyAdditiveOperationLaunchesInVacatedDestinationPane(t *testing.T) {
 		paneDestinations:  map[string]string{"w1:p1": destinationKey("work", "implementation")},
 		emptyPanes:        map[string]bool{"w1:p1": true},
 	}
+	cwd := t.TempDir()
+	secret := "dummy-secret-with-spaces"
 	err := applyAdditiveOperation("work", state, planner.Operation{
-		WorkspaceKey: "work", WorkspaceID: "w1",
+		WorkspaceKey: "work", WorkspaceID: "w1", WorkspaceCwd: cwd,
 		TabKey: "implementation", TabID: "w1:t1",
 		DestinationPaneID: "w1:p1",
-		Pane:              manifest.Pane{Key: "agent", PaneID: "captured", Agent: "claude", Name: "agent", Argv: []string{"claude"}},
+		Pane: manifest.Pane{
+			Key: "agent", PaneID: "captured", Agent: "claude", Name: "agent", Cwd: cwd,
+			Argv: []string{"claude", "--settings", "a file.json"}, Env: map[string]string{"API_TOKEN": secret},
+		},
 	})
 	if err != nil {
 		t.Fatalf("apply: %v", err)
@@ -98,9 +103,27 @@ func TestApplyAdditiveOperationLaunchesInVacatedDestinationPane(t *testing.T) {
 	if strings.Contains(commands, "pane split") {
 		t.Fatalf("vacated destination was split instead of reused:\n%s", commands)
 	}
-	if !strings.Contains(commands, "pane run w1:p1") {
-		t.Fatalf("agent was not launched in vacated pane:\n%s", commands)
+	if !strings.Contains(commands, "pane run w1:p1") || !strings.Contains(commands, "__launch-payload") {
+		t.Fatalf("agent was not launched through the structured payload helper:\n%s", commands)
 	}
+	if strings.Contains(commands, secret) || strings.Contains(commands, "--env") || strings.Contains(commands, "a file.json") {
+		t.Fatalf("Herdr command exposed structured launch data:\n%s", commands)
+	}
+	var payloadPath string
+	for _, field := range strings.Fields(commands) {
+		field = strings.Trim(field, "'")
+		if strings.HasSuffix(field, "/payload.json") {
+			payloadPath = field
+			break
+		}
+	}
+	if payloadPath == "" {
+		t.Fatalf("launch command omitted payload path:\n%s", commands)
+	}
+	if _, err := os.Stat(payloadPath); err != nil {
+		t.Fatalf("payload disappeared before the destination shell could consume it: %v", err)
+	}
+	defer os.RemoveAll(filepath.Dir(payloadPath))
 	if state.emptyPanes["w1:p1"] {
 		t.Fatal("reused pane remained marked empty")
 	}

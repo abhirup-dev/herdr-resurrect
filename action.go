@@ -6,6 +6,8 @@ import (
 	"os"
 	"sort"
 	"strings"
+
+	"github.com/abhirup-dev/herdr-resurrect/internal/capture"
 )
 
 // action is the plugin entrypoint dispatched from herdr-plugin.toml
@@ -19,6 +21,8 @@ func action(args []string) int {
 	switch args[0] {
 	case "ping":
 		return actionPing()
+	case "process-info":
+		return actionProcessInfo(args[1:])
 	default:
 		fmt.Fprintf(os.Stderr, "unknown action %q\n", args[0])
 		return 2
@@ -49,6 +53,46 @@ func actionPing() int {
 	}
 	for _, k := range keys {
 		fmt.Printf("%s=%s\n", k, os.Getenv(k))
+	}
+	return 0
+}
+
+func actionProcessInfo(args []string) int {
+	paneID := os.Getenv("HERDR_PANE_ID")
+	session := ""
+	for len(args) > 0 {
+		switch args[0] {
+		case "--pane":
+			if len(args) < 2 || args[1] == "" {
+				fmt.Fprintln(os.Stderr, "process-info: --pane needs an ID")
+				return 2
+			}
+			paneID = args[1]
+			args = args[2:]
+		case "--session":
+			if len(args) < 2 || args[1] == "" {
+				fmt.Fprintln(os.Stderr, "process-info: --session needs a name")
+				return 2
+			}
+			session = args[1]
+			args = args[2:]
+		default:
+			fmt.Fprintf(os.Stderr, "process-info: unknown option %q\n", args[0])
+			return 2
+		}
+	}
+	if paneID == "" {
+		fmt.Fprintln(os.Stderr, "process-info: no invoking pane; pass --pane ID")
+		return 2
+	}
+	observation, err := capture.ObservePane(session, paneID)
+	if err != nil {
+		fmt.Fprintf(os.Stderr, "process-info: %v\n", err)
+		return 1
+	}
+	if err := json.NewEncoder(os.Stdout).Encode(observation); err != nil {
+		fmt.Fprintf(os.Stderr, "process-info: encode: %v\n", err)
+		return 1
 	}
 	return 0
 }

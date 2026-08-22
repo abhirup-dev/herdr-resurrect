@@ -8,16 +8,20 @@ Persistence for [Herdr](https://herdr.dev): capture, archive, and env-faithfully
 
 Herdr's native restore can relaunch an agent without the environment and launcher context that selected its provider, model, credentials, or proxy. A pane started through an env-based wrapper may therefore return as the wrong provider or as a dead shell.
 
-Herdr Resurrect captures the pane's replayable process state and restores it without needing to understand how the launcher produced that state.
+Herdr Resurrect captures the resolved foreground process state and restores structured argv, CWD, and environment without needing the original alias, shell function, or launcher configuration.
 
 ## What it guarantees
 
-- **Environment-faithful:** preserves stable launch environment, argv, CWD, and native session identity.
+- **Environment-faithful:** preserves stable launch environment, structured argv, CWD, and native session identity without replaying a reconstructed shell command.
 - **Additive:** creates or launches only what is missing. Existing live occupants are never closed, replaced, moved, or overwritten.
 - **Live-aware:** distinguishes existing topology from actual live agents. Missing agents can reuse positively identified idle shell panes; foreground commands remain untouched.
 - **Fail-closed:** stale plans and unavailable live topology block execution.
 - **Safe by default:** mutating commands are dry-runs until `--yes`.
 - **One implementation:** the CLI and Herdr plugin share the same archive, planner, defaults, and executor.
+
+## Platforms
+
+The plugin supports macOS and Linux. Environment capture uses Darwin's native `kern.procargs2` interface on macOS and the process's exec-time, NUL-delimited `/proc/<pid>/environ` block on Linux. The Go binary cross-builds for Windows, but agent capture and structured restore currently fail closed there because Herdr 0.8.2 exposes neither process environment nor argv-native execution. A future Herdr structured launch API is preferred over process scraping and shell command injection on every platform.
 
 ## Install
 
@@ -76,6 +80,8 @@ show the projected before/after topology
 revalidate live destinations
         ↓
 create missing topology or launch into safe idle shells
+        ↓
+consume a private payload and exec captured argv directly
 ```
 
 Captured split geometry is pruned to the selected subset. Omitted branches collapse while retained pane ordering, direction, and ratio are preserved. Adding to an already-populated tab is best-effort so existing topology remains unchanged.
@@ -107,8 +113,9 @@ The local plugin exposes:
 
 - `herdr-resurrect.open-browser`
 - `herdr-resurrect.stop-current`
+- `herdr-resurrect.process-info` — read-only JSON from Herdr's native pane process metadata
 
-The popup inherits the invoking session's `HERDR_SOCKET_PATH`. `HERDR_BIN_PATH` is honored by the launcher.
+`process-info` reports the pane, shell PID, foreground process group, and conservatively redacted argv/CWD. It never emits a process environment or raw command line. The popup inherits the invoking session's `HERDR_SOCKET_PATH`. `HERDR_BIN_PATH` is honored by the launcher.
 
 ## Brand images
 

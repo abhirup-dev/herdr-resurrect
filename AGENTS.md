@@ -61,13 +61,15 @@ Do not treat shared topology as a live occupant. A captured agent whose old pane
 
 ## Environment replay
 
-Capture reads the foreground process environment via `ps Ewww` and replay filters in `internal/strategy`.
+Capture takes argv, CWD, occupancy, and agent identity from Herdr's structured APIs. Environment acquisition is isolated by platform: Herdr-provided structured environment wins when available, Darwin uses `kern.procargs2`, and Linux reads the exec-time block from `/proc/<pid>/environ`. Windows capture and structured restore fail closed until Herdr exposes environment and argv-native execution.
 
-- Empty captured environment is faithful by definition; some agents scrub their own environ.
+- Empty captured environment is faithful by definition; unavailable environment is an error.
 - Replay excludes transient Herdr, multiplexer, terminal, process, and stale hook values.
 - Any changed replayable value is drift, not only provider-prefixed values.
 - Never replay cmux's temporary `NODE_OPTIONS` preload.
-- Preserve launcher argv and avoid appending duplicate resume fragments.
+- Preserve structured launcher argv and avoid appending duplicate resume fragments.
+- Restoration writes a private, short-lived launch payload and execs argv directly. Do not put payload contents or environment values in Herdr CLI arguments, errors, tests, or logs.
+- Aliases and shell functions are not serialized; capture records the resolved foreground process they launched. Restore must not require the original shell startup files.
 - A zero-turn agent may have no durable session file; relaunch fresh rather than passing a dead resume ID.
 
 ## Talking to Herdr

@@ -9,6 +9,7 @@ import (
 	"fmt"
 	"os"
 	"os/exec"
+	"strings"
 )
 
 // Bin returns the herdr binary path to invoke.
@@ -36,9 +37,48 @@ func Run(args ...string) ([]byte, error) {
 	cmd.Stdout = &stdout
 	cmd.Stderr = &stderr
 	if err := cmd.Run(); err != nil {
-		return nil, fmt.Errorf("herdr %v: %w (stderr: %s)", args, err, stderr.String())
+		return nil, fmt.Errorf("herdr %v: %w (stderr: %s)", redactedArgs(args), err, redactedOutput(stderr.String(), args))
 	}
 	return stdout.Bytes(), nil
+}
+
+func redactedArgs(args []string) []string {
+	redacted := append([]string(nil), args...)
+	for i := 0; i < len(redacted); i++ {
+		if redacted[i] == "--env" && i+1 < len(redacted) {
+			key, _, ok := strings.Cut(redacted[i+1], "=")
+			if ok {
+				redacted[i+1] = key + "=<redacted>"
+			}
+			i++
+			continue
+		}
+		if strings.HasPrefix(redacted[i], "--env=") {
+			key, _, ok := strings.Cut(strings.TrimPrefix(redacted[i], "--env="), "=")
+			if ok {
+				redacted[i] = "--env=" + key + "=<redacted>"
+			}
+		}
+	}
+	return redacted
+}
+
+func redactedOutput(output string, args []string) string {
+	for i := 0; i < len(args); i++ {
+		var assignment string
+		switch {
+		case args[i] == "--env" && i+1 < len(args):
+			assignment = args[i+1]
+			i++
+		case strings.HasPrefix(args[i], "--env="):
+			assignment = strings.TrimPrefix(args[i], "--env=")
+		}
+		_, value, ok := strings.Cut(assignment, "=")
+		if ok && value != "" {
+			output = strings.ReplaceAll(output, value, "<redacted>")
+		}
+	}
+	return output
 }
 
 // RunRawInto executes a herdr command and decodes its stdout directly into
@@ -50,7 +90,7 @@ func RunRawInto(v any, args ...string) error {
 		return err
 	}
 	if err := json.Unmarshal(out, v); err != nil {
-		return fmt.Errorf("herdr %v: decode: %w", args, err)
+		return fmt.Errorf("herdr %v: decode: %w", redactedArgs(args), err)
 	}
 	return nil
 }
@@ -65,10 +105,10 @@ func RunInto(v any, args ...string) error {
 		Result json.RawMessage `json:"result"`
 	}
 	if err := json.Unmarshal(out, &env); err != nil {
-		return fmt.Errorf("herdr %v: decode: %w", args, err)
+		return fmt.Errorf("herdr %v: decode: %w", redactedArgs(args), err)
 	}
 	if err := json.Unmarshal(env.Result, v); err != nil {
-		return fmt.Errorf("herdr %v: result decode: %w", args, err)
+		return fmt.Errorf("herdr %v: result decode: %w", redactedArgs(args), err)
 	}
 	return nil
 }

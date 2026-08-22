@@ -5,8 +5,10 @@ package strategy
 
 import (
 	"fmt"
+	"net/url"
 	"os"
 	"path/filepath"
+	"runtime"
 	"strings"
 
 	"charm.land/lipgloss/v2"
@@ -84,20 +86,52 @@ func ProviderVar(k string) bool {
 	return false
 }
 
-// TransientEnv lists vars that differ per pane incarnation by design and are
-// never evidence of provider loss: herdr re-injects HERDR_* fresh, shells
-// churn their session keys, and macOS adds per-process system vars.
-func TransientEnv(k string) bool {
-	for _, p := range []string{
-		"HERDR_", "CMUX_", "SSH_", "LC_", "XPC", "STARSHIP_", "ATUIN_", "__CF", "__MISE", "_ZO", "OSLog",
+// CredentialEnv reports whether a value authenticates a user or service.
+// Credential values are intentionally never replayed from an archive: the
+// destination user's current authentication must decide access.
+func CredentialEnv(key string) bool {
+	key = strings.ToUpper(key)
+	for _, suffix := range []string{
+		"_API_KEY", "_AUTH_TOKEN", "_ACCESS_TOKEN", "_REFRESH_TOKEN", "_TOKEN",
+		"_SECRET", "_PASSWORD", "_CREDENTIAL", "_CREDENTIALS", "_PRIVATE_KEY",
+		"_ACCESS_KEY_ID", "_SECRET_ACCESS_KEY",
 	} {
-		if strings.HasPrefix(k, p) {
+		if strings.HasSuffix(key, suffix) {
 			return true
 		}
 	}
-	switch k {
-	case "CLAUDECODE", "CLAUDE_PID", "SHLVL", "PWD", "OLDPWD", "_", "LINES", "COLUMNS", "TERM", "TERM_PROGRAM", "TERM_PROGRAM_VERSION", "TERM_SESSION_ID", "TMPDIR", "DISPLAY", "SSH_AUTH_SOCK", "COMMAND_MODE", "LaunchInstanceID", "OSLogRateLimit", "MISE_SHELL", "GHOSTTY_SURFACE_ID":
-		return true
+	return key == "GOOGLE_APPLICATION_CREDENTIALS"
+}
+
+// TransientEnv lists vars that differ per pane incarnation by design and are
+// never evidence of provider loss: herdr re-injects HERDR_* fresh, shells
+// churn their session keys, and macOS adds per-process system vars.
+func TransientEnv(key string) bool {
+	return transientEnv(key, runtime.GOOS == "windows")
+}
+
+func transientEnv(key string, caseInsensitive bool) bool {
+	for _, prefix := range []string{
+		"HERDR_", "CMUX_", "CLAUDE_CODE_", "SSH_", "LC_", "XPC", "STARSHIP_", "ATUIN_", "__CF", "__MISE", "_ZO", "OSLog",
+	} {
+		candidate, expected := key, prefix
+		if caseInsensitive {
+			candidate, expected = strings.ToUpper(candidate), strings.ToUpper(expected)
+		}
+		if strings.HasPrefix(candidate, expected) {
+			return true
+		}
+	}
+	for _, transient := range []string{
+		"CLAUDECODE", "CLAUDE_PID", "SHLVL", "PWD", "OLDPWD", "_", "LINES", "COLUMNS", "TERM", "TERM_PROGRAM", "TERM_PROGRAM_VERSION", "TERM_SESSION_ID", "TMPDIR", "DISPLAY", "SSH_AUTH_SOCK", "COMMAND_MODE", "LaunchInstanceID", "OSLogRateLimit", "MISE_SHELL", "GHOSTTY_SURFACE_ID",
+	} {
+		candidate, expected := key, transient
+		if caseInsensitive {
+			candidate, expected = strings.ToUpper(candidate), strings.ToUpper(expected)
+		}
+		if candidate == expected {
+			return true
+		}
 	}
 	return false
 }
@@ -105,15 +139,21 @@ func TransientEnv(k string) bool {
 // ReplayTransientEnv reports environment inherited from a terminal or agent
 // runtime rather than user/provider configuration. It must not cross a
 // restoration boundary: those values refer to the source process or machine.
-func ReplayTransientEnv(k, v string) bool {
-	if TransientEnv(k) {
+func ReplayTransientEnv(key, value string) bool {
+	if TransientEnv(key) || CredentialEnv(key) {
+		return true
+	}
+	if runtime.GOOS == "windows" {
+		key = strings.ToUpper(key)
+	}
+	if key == "PATH" {
 		return true
 	}
 	// cmux injects a temporary Node preload into Claude processes to support
 	// its own hooks. The file is removed with the source session; replaying
 	// the stale --require makes every later Node hook crash before it runs.
-	return k == "NODE_OPTIONS" && (strings.Contains(v, "cmux-claude-node-options") ||
-		strings.Contains(v, "restore-node-options.cjs"))
+	return key == "NODE_OPTIONS" && (strings.Contains(value, "cmux-claude-node-options") ||
+		strings.Contains(value, "restore-node-options.cjs"))
 }
 
 // ReplayEnv filters a captured env block down to what should be blindly
@@ -132,14 +172,40 @@ func ReplayEnv(env map[string]string) map[string]string {
 // RelaunchCmdline composes the shell command for pane run. If argv already
 // carries the resume fragment (the pane was captured while resuming), the
 // fragment is not appended twice.
-func RelaunchCmdline(argv []string, resumeArgs []string) string {
-	parts := append([]string{}, argv...)
-	if len(resumeArgs) > 0 {
-		joined := strings.Join(parts, " ")
-		sid := resumeArgs[len(resumeArgs)-1]
-		if !strings.Contains(joined, sid) {
-			parts = append(parts, resumeArgs...)
+// LaunchArgv returns a structured executable argument vector. It never parses
+// display-oriented command text, because doing so would lose quoting and empty
+// arguments. Snapshots with command text but no argv fail closed; snapshots with
+// neither can still use the canonical agent kind as a legacy fresh-launch fallback.
+func LaunchArgv(argv []string, cmdline, kind string, resumeArgs []string) ([]string, error) {
+	parts := append([]string(nil), argv...)
+	if len(parts) == 0 && cmdline != "" {
+		return nil, fmt.Errorf("captured process has command text but no structured argv; recapture before restoring")
+	}
+	if len(parts) == 0 && kind != "" {
+		parts = []string{kind}
+	}
+	if len(parts) == 0 {
+		return nil, fmt.Errorf("captured process has no structured argv")
+	}
+	if len(resumeArgs) > 0 && !containsResumeIdentity(parts, resumeArgs[len(resumeArgs)-1]) {
+		parts = append(parts, resumeArgs...)
+	}
+	return parts, nil
+}
+
+func containsResumeIdentity(argv []string, identity string) bool {
+	for _, arg := range argv {
+		if arg == identity || strings.HasSuffix(arg, "="+identity) {
+			return true
 		}
+	}
+	return false
+}
+
+func RelaunchCmdline(argv []string, resumeArgs []string) string {
+	parts, err := LaunchArgv(argv, "", "", resumeArgs)
+	if err != nil {
+		return ""
 	}
 	for index, part := range parts {
 		parts[index] = shellQuote(part)
@@ -163,13 +229,14 @@ func shellQuote(arg string) string {
 // is hidden from the process table (pi reports argv0 only): try herdr's
 // cmdline, then the detected agent kind as the bare command.
 func LaunchCmdline(argv []string, cmdline, kind string, resumeArgs []string) string {
-	if len(argv) == 0 && cmdline != "" {
-		argv = strings.Fields(cmdline)
+	parts, err := LaunchArgv(argv, cmdline, kind, resumeArgs)
+	if err != nil {
+		return ""
 	}
-	if len(argv) == 0 && kind != "" {
-		argv = []string{kind}
+	for index, part := range parts {
+		parts[index] = shellQuote(part)
 	}
-	return RelaunchCmdline(argv, resumeArgs)
+	return strings.Join(parts, " ")
 }
 
 // Describe renders argv for one-line plans.
@@ -196,28 +263,39 @@ func ProviderLabel(kind string, env map[string]string) string {
 	default:
 		keys = []string{"ANTHROPIC_BASE_URL", "OPENAI_BASE_URL", "KCLAUDE_BASE_URL", "DEEPC_BASE_URL", "ZAI_BASE_URL"}
 	}
-	for _, k := range keys {
-		if u := env[k]; u != "" {
-			host := u
-			if i := strings.Index(host, "://"); i >= 0 {
-				host = host[i+3:]
-			}
-			if i := strings.IndexByte(host, '/'); i >= 0 {
-				host = host[:i]
-			}
-			switch {
-			case strings.HasPrefix(host, "127.0.0.1"), caseLocal(host):
-				return "local proxy"
-			case strings.Contains(host, "z.ai"):
-				return "z.ai"
-			case strings.Contains(host, "anthropic.com"):
-				return "anthropic"
-			default:
-				return host
-			}
+	for _, key := range keys {
+		raw := env[key]
+		if raw == "" {
+			continue
+		}
+		host := providerHost(raw)
+		if host == "" {
+			return kind
+		}
+		switch {
+		case strings.HasPrefix(host, "127.0.0.1"), caseLocal(host):
+			return "local proxy"
+		case strings.Contains(host, "z.ai"):
+			return "z.ai"
+		case strings.Contains(host, "anthropic.com"):
+			return "anthropic"
+		default:
+			return host
 		}
 	}
 	return kind
+}
+
+func providerHost(raw string) string {
+	candidate := raw
+	if !strings.Contains(candidate, "://") {
+		candidate = "//" + candidate
+	}
+	parsed, err := url.Parse(candidate)
+	if err != nil {
+		return ""
+	}
+	return parsed.Hostname()
 }
 
 func caseLocal(h string) bool { return strings.HasPrefix(h, "localhost") }

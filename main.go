@@ -2,8 +2,7 @@
 // herdr sessions, workspaces, and agents.
 //
 // Design invariants:
-//   - faithful replay: capture the live environment (ps Ewww) and replay it
-//     blindly; no knowledge of any particular launcher scheme (agents.sh).
+//   - faithful replay: capture structured argv, CWD, and environment without\n//     depending on aliases, functions, or a particular shell setup.
 //   - verify first: every mutating verb prints a plan and its conflicts;
 //     execution requires --yes.
 //   - manifest keys panes by agent name/role, never by pane id (ids are not
@@ -14,6 +13,7 @@ import (
 	"fmt"
 	"os"
 
+	"github.com/abhirup-dev/herdr-resurrect/internal/launch"
 	"github.com/abhirup-dev/herdr-resurrect/internal/tui"
 )
 
@@ -70,6 +70,14 @@ func main() {
 		}
 	case "action":
 		code = action(os.Args[2:])
+	case "__launch-payload":
+		if len(os.Args) != 3 {
+			fmt.Fprintln(os.Stderr, "invalid internal launch request")
+			code = 2
+		} else if err := launch.Execute(os.Args[2]); err != nil {
+			fmt.Fprintf(os.Stderr, "launch: %v\n", err)
+			code = 1
+		}
 	case "-h", "--help", "help":
 		fmt.Print(usage)
 	default:

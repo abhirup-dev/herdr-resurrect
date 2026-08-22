@@ -1,13 +1,12 @@
 // Package capture walks a herdr session and records a faithful snapshot.
-// Faithful means: the pane's live environment is captured verbatim from the
-// process table (ps Ewww) and replayed blindly. Capture assumes no knowledge
-// of how that environment was produced — launchers, wrappers, or shells.
+// Faithful means: the pane's live environment is captured from the native
+// process API and replayed without depending on launch aliases or shell setup.
+// Capture assumes no knowledge of how that environment was produced.
 package capture
 
 import (
 	"fmt"
-	"os/exec"
-	"regexp"
+	"path/filepath"
 	"strings"
 	"time"
 
@@ -42,15 +41,21 @@ type agentEntry struct {
 		Source string `json:"source"`
 	} `json:"agent_session"`
 }
+type foregroundProcess struct {
+	Argv    []string          `json:"argv"`
+	Argv0   string            `json:"argv0"`
+	Cmdline string            `json:"cmdline"`
+	Cwd     string            `json:"cwd"`
+	Env     map[string]string `json:"env,omitempty"`
+	Name    string            `json:"name"`
+	Pid     int               `json:"pid"`
+}
+
 type processInfo struct {
-	ForegroundProcessGroupID int `json:"foreground_process_group_id"`
-	ForegroundProcesses      []struct {
-		Argv    []string `json:"argv"`
-		Cmdline string   `json:"cmdline"`
-		Cwd     string   `json:"cwd"`
-		Pid     int      `json:"pid"`
-	} `json:"foreground_processes"`
-	ShellPid int `json:"shell_pid"`
+	PaneID                   string              `json:"pane_id"`
+	ForegroundProcessGroupID int                 `json:"foreground_process_group_id"`
+	ForegroundProcesses      []foregroundProcess `json:"foreground_processes"`
+	ShellPid                 int                 `json:"shell_pid"`
 }
 
 type sessionEntry struct {
@@ -66,8 +71,6 @@ type Options struct {
 	WorkspaceIDs []string
 	PaneIDs      []string // non-empty creates a curated snapshot with full topology context
 }
-
-var envKey = regexp.MustCompile(`^[A-Za-z_][A-Za-z0-9_]*$`)
 
 // Session captures the live session named opts.Session.
 func Session(opts Options) (*manifest.Snapshot, error) {
@@ -218,20 +221,21 @@ func capturePane(scope []string, p paneEntry, agent agentEntry, hydrate bool) (m
 		mp.Shell = true
 		return mp, nil
 	}
-	mp.Argv = fg.Argv
+	mp.Argv = structuredArgv(fg.Argv, fg.Argv0)
 	mp.Cmdline = fg.Cmdline
+	mp.Cwd = firstNonEmpty(fg.Cwd, mp.Cwd)
 	if mp.Agent == "" {
 		// No agent, but a foreground command may still be running.
 		mp.Shell = fg.Pid != info.ProcessInfo.ShellPid
-		if mp.Shell {
-			env, _ := psEnv(fg.Pid)
-			mp.Env = env
-		}
 		return mp, nil
 	}
-	env, err := psEnv(fg.Pid)
+	if fg.Env != nil {
+		mp.Env = fg.Env
+		return mp, nil
+	}
+	env, err := processEnv(fg.Pid)
 	if err != nil {
-		return mp, fmt.Errorf("pane %s env: %w", p.PaneID, err)
+		return mp, fmt.Errorf("pane %s environment: %w", p.PaneID, err)
 	}
 	mp.Env = env
 	return mp, nil
@@ -240,44 +244,50 @@ func capturePane(scope []string, p paneEntry, agent agentEntry, hydrate bool) (m
 // foreground picks the pane's foreground process: the process whose pid leads
 // the foreground process group. Falls back to matching the detected agent
 // name in argv[0].
-func foreground(info *processInfo, agentKind string) *struct {
-	Argv    []string `json:"argv"`
-	Cmdline string   `json:"cmdline"`
-	Cwd     string   `json:"cwd"`
-	Pid     int      `json:"pid"`
-} {
+func foreground(info *processInfo, agentKind string) *foregroundProcess {
+	var leader *foregroundProcess
 	for i := range info.ForegroundProcesses {
-		p := &info.ForegroundProcesses[i]
-		if info.ForegroundProcessGroupID != 0 && p.Pid == info.ForegroundProcessGroupID {
-			return p
+		process := &info.ForegroundProcesses[i]
+		if info.ForegroundProcessGroupID != 0 && process.Pid == info.ForegroundProcessGroupID {
+			leader = process
+			break
 		}
 	}
-	for i := range info.ForegroundProcesses {
-		p := &info.ForegroundProcesses[i]
-		if agentKind != "" && len(p.Argv) > 0 && strings.Contains(p.Argv[0], agentKind) {
-			return p
-		}
+	if agentKind == "" {
+		return leader
 	}
-	return nil
+	var match *foregroundProcess
+	for i := range info.ForegroundProcesses {
+		process := &info.ForegroundProcesses[i]
+		if len(process.Argv) == 0 || executableKind(process.Argv[0]) != agentKind {
+			continue
+		}
+		if match != nil {
+			if leader != nil && len(leader.Argv) > 0 && executableKind(leader.Argv[0]) == agentKind {
+				return leader
+			}
+			return nil
+		}
+		match = process
+	}
+	if match != nil {
+		return match
+	}
+	return leader
 }
 
-// psEnv reads a process's live environment. macOS-only for now
-// (`ps Ewww`); Linux would use /proc/<pid>/environ.
-func psEnv(pid int) (map[string]string, error) {
-	out, err := exec.Command("ps", "Ewww", "-p", fmt.Sprint(pid), "-o", "command=").Output()
-	if err != nil {
-		return nil, err
+func executableKind(argv0 string) string {
+	name := filepath.Base(argv0)
+	return strings.TrimSuffix(strings.ToLower(name), ".exe")
+}
+
+func structuredArgv(argv []string, argv0 string) []string {
+	captured := append([]string(nil), argv...)
+	if len(captured) == 0 || argv0 == "" || filepath.IsAbs(captured[0]) || !filepath.IsAbs(argv0) {
+		return captured
 	}
-	env := map[string]string{}
-	fields := strings.Fields(string(out))
-	for _, f := range fields[1:] { // fields[0] is argv0
-		if k, v, ok := strings.Cut(f, "="); ok && envKey.MatchString(k) && k != "" {
-			env[k] = v
-		}
-	}
-	// Empty env is legitimate: some agents (pi) scrub their own environ at
-	// startup, and capturing that faithfully is the whole point.
-	return env, nil
+	captured[0] = argv0
+	return captured
 }
 
 // SessionInfo is the exported session-listing row.

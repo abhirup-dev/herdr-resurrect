@@ -16,18 +16,25 @@ contexts = ["global"]
 command = ["./bin/herdr-resurrect", "action", "ping"]
 
 [[actions]]
+id = "process-info"
+title = "Inspect Current Pane Process Info"
+description = "Read-only structured process metadata; excludes environments and redacts sensitive argv values."
+contexts = ["global"]
+command = ["./bin/herdr-resurrect", "action", "process-info"]
+
+[[actions]]
 id = "open-browser"
 title = "Open Herdr Resurrect"
 description = "Open the session archive and additive restoration planner."
 contexts = ["global"]
-command = ["bash", "scripts/open-browser.sh"]
+command = ["sh", "scripts/open-browser.sh"]
 
 [[actions]]
 id = "stop-current"
 title = "Capture and Stop Current Session"
 description = "Capture the invoking session, preview the stopped topology, then ask for confirmation."
 contexts = ["global"]
-command = ["bash", "scripts/open-stop.sh"]
+command = ["sh", "scripts/open-stop.sh"]
 
 # The interactive browser. Opens as a session-modal popup; closes when the
 # TUI exits. Also available as a plain verb: `herdr-resurrect browse`.

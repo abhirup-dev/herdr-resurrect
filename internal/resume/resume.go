@@ -13,6 +13,7 @@ import (
 
 	"github.com/abhirup-dev/herdr-resurrect/internal/capture"
 	"github.com/abhirup-dev/herdr-resurrect/internal/herdr"
+	"github.com/abhirup-dev/herdr-resurrect/internal/launch"
 	"github.com/abhirup-dev/herdr-resurrect/internal/manifest"
 	"github.com/abhirup-dev/herdr-resurrect/internal/planner"
 	"github.com/abhirup-dev/herdr-resurrect/internal/strategy"
@@ -202,8 +203,17 @@ func EnsureServer(session string) error {
 		return fmt.Errorf("boot pane: %w", err)
 	}
 	boot := split.Pane.PaneID
-	scrub := "env -u HERDR_ENV -u HERDR_SOCKET_PATH -u HERDR_PANE_ID -u HERDR_WORKSPACE_ID -u HERDR_TAB_ID -u HERDR_SESSION"
-	if _, err := herdr.Run("pane", "run", boot, fmt.Sprintf("%s herdr session attach %s", scrub, session)); err != nil {
+	prepared, err := launch.Prepare(
+		[]string{herdr.Bin(), "session", "attach", session},
+		os.TempDir(), nil,
+		"HERDR_ENV", "HERDR_SOCKET_PATH", "HERDR_PANE_ID", "HERDR_WORKSPACE_ID", "HERDR_TAB_ID", "HERDR_SESSION",
+	)
+	if err != nil {
+		_, _ = herdr.Run("pane", "close", boot)
+		return fmt.Errorf("prepare attach: %w", err)
+	}
+	if _, err := herdr.Run("pane", "run", boot, prepared.Command); err != nil {
+		prepared.Cleanup()
 		_, _ = herdr.Run("pane", "close", boot)
 		return fmt.Errorf("attach: %w", err)
 	}
@@ -242,7 +252,7 @@ func Apply(plan *Plan, dryRun bool) error {
 		if pp.Live != nil {
 			anchor = pp.Live.PaneID
 		}
-		np, err := launchPane(plan.Session, anchor, pp, relaunch)
+		np, err := launchPane(plan.Session, anchor, pp)
 		if err != nil {
 			return fmt.Errorf("%s: %w", pp.Manifest.Key, err)
 		}
@@ -270,13 +280,10 @@ func resumeArgsFor(pp PanePlan) []string {
 // launchPane splits a new pane beside anchor with the manifest env injected,
 // runs the relaunch command, waits for agent detection, and restores the
 // captured name. Returns the new pane id.
-func launchPane(session, anchor string, pp PanePlan, relaunch string) (string, error) {
+func launchPane(session, anchor string, pp PanePlan) (string, error) {
 	scope := herdr.SessionScope(session)
 	args := append(append([]string{}, scope...), "pane", "split", "--pane", anchor,
 		"--direction", "right", "--ratio", "0.5", "--cwd", pp.Manifest.Cwd, "--no-focus")
-	for k, v := range strategy.ReplayEnv(pp.Manifest.Env) {
-		args = append(args, "--env", k+"="+v)
-	}
 	var split struct {
 		Pane struct {
 			PaneID string `json:"pane_id"`
@@ -286,8 +293,16 @@ func launchPane(session, anchor string, pp PanePlan, relaunch string) (string, e
 		return "", fmt.Errorf("split: %w", err)
 	}
 	np := split.Pane.PaneID
-
-	if _, err := herdr.Run(append(scope, "pane", "run", np, relaunch)...); err != nil {
+	argv, err := strategy.LaunchArgv(pp.Manifest.Argv, pp.Manifest.Cmdline, pp.Manifest.Agent, resumeArgsFor(pp))
+	if err != nil {
+		return np, err
+	}
+	prepared, err := launch.Prepare(argv, pp.Manifest.Cwd, strategy.ReplayEnv(pp.Manifest.Env))
+	if err != nil {
+		return np, fmt.Errorf("prepare launch: %w", err)
+	}
+	if _, err := herdr.Run(append(scope, "pane", "run", np, prepared.Command)...); err != nil {
+		prepared.Cleanup()
 		return np, fmt.Errorf("run: %w", err)
 	}
 	if err := waitForAgent(session, np); err != nil {
@@ -357,7 +372,7 @@ func Unpark(target string, snap *manifest.Snapshot, dryRun bool) error {
 				pp := PanePlan{Manifest: p, Action: Resurrect, Fresh: !strategy.SessionOnDisk(p.Agent, p.SID, p.Env)}
 				relaunch := strategy.LaunchCmdline(p.Argv, p.Cmdline, p.Agent, resumeArgsFor(pp))
 				fmt.Printf("    %-12s %s\n", p.Key, relaunch)
-				np, err := launchPane(target, anchor, pp, relaunch)
+				np, err := launchPane(target, anchor, pp)
 				if err != nil {
 					return fmt.Errorf("%s: %w", p.Key, err)
 				}

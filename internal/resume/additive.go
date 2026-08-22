@@ -5,6 +5,7 @@ import (
 
 	"github.com/abhirup-dev/herdr-resurrect/internal/capture"
 	"github.com/abhirup-dev/herdr-resurrect/internal/herdr"
+	"github.com/abhirup-dev/herdr-resurrect/internal/launch"
 	"github.com/abhirup-dev/herdr-resurrect/internal/manifest"
 	"github.com/abhirup-dev/herdr-resurrect/internal/planner"
 	"github.com/abhirup-dev/herdr-resurrect/internal/strategy"
@@ -147,7 +148,7 @@ func applyAdditiveOperation(session string, state *additiveState, operation plan
 		state.tabIDs[destination] = created.tabID
 		state.createdTabs[destination] = true
 		state.fallbacks[destination] = created.paneID
-		if err := launchInPane(session, created.paneID, operation.Pane); err != nil {
+		if err := launchInPane(session, created.paneID, operation.Pane, operation.WorkspaceCwd); err != nil {
 			return err
 		}
 		state.paneIDs[operation.Pane.Key] = created.paneID
@@ -163,7 +164,7 @@ func applyAdditiveOperation(session string, state *additiveState, operation plan
 		state.tabIDs[destination] = created.tabID
 		state.createdTabs[destination] = true
 		state.fallbacks[destination] = created.paneID
-		if err := launchInPane(session, created.paneID, operation.Pane); err != nil {
+		if err := launchInPane(session, created.paneID, operation.Pane, operation.WorkspaceCwd); err != nil {
 			return err
 		}
 		state.paneIDs[operation.Pane.Key] = created.paneID
@@ -171,7 +172,7 @@ func applyAdditiveOperation(session string, state *additiveState, operation plan
 	}
 
 	if operation.DestinationPaneID != "" {
-		if err := launchInPane(session, operation.DestinationPaneID, operation.Pane); err != nil {
+		if err := launchInPane(session, operation.DestinationPaneID, operation.Pane, operation.WorkspaceCwd); err != nil {
 			return err
 		}
 		state.paneIDs[operation.Pane.Key] = operation.DestinationPaneID
@@ -193,7 +194,7 @@ func applyAdditiveOperation(session string, state *additiveState, operation plan
 	if err != nil {
 		return err
 	}
-	if err := launchInPane(session, paneID, operation.Pane); err != nil {
+	if err := launchInPane(session, paneID, operation.Pane, operation.WorkspaceCwd); err != nil {
 		return err
 	}
 	state.paneIDs[operation.Pane.Key] = paneID
@@ -216,7 +217,6 @@ func createWorkspace(session string, operation planner.Operation) (createdDestin
 		label = operation.WorkspaceKey
 	}
 	args := append(herdr.SessionScope(session), "workspace", "create", "--cwd", cwd, "--label", label, "--no-focus")
-	args = appendReplayEnv(args, operation.Pane.Env)
 	var result struct {
 		Workspace struct {
 			WorkspaceID string `json:"workspace_id"`
@@ -252,7 +252,6 @@ func createTab(session, workspaceID string, operation planner.Operation) (create
 	}
 	args := append(herdr.SessionScope(session), "tab", "create", "--workspace", workspaceID,
 		"--cwd", cwd, "--label", label, "--no-focus")
-	args = appendReplayEnv(args, operation.Pane.Env)
 	var result struct {
 		Tab struct {
 			TabID string `json:"tab_id"`
@@ -283,7 +282,6 @@ func splitAdditivePane(session, anchor string, operation planner.Operation) (str
 	args := append(herdr.SessionScope(session), "pane", "split", "--pane", anchor,
 		"--direction", direction, "--ratio", fmt.Sprintf("%.4f", ratio),
 		"--cwd", cwd, "--no-focus")
-	args = appendReplayEnv(args, operation.Pane.Env)
 	var result struct {
 		Pane struct {
 			PaneID string `json:"pane_id"`
@@ -295,20 +293,25 @@ func splitAdditivePane(session, anchor string, operation planner.Operation) (str
 	return result.Pane.PaneID, nil
 }
 
-func appendReplayEnv(args []string, env map[string]string) []string {
-	for key, value := range strategy.ReplayEnv(env) {
-		args = append(args, "--env", key+"="+value)
-	}
-	return args
-}
-
-func launchInPane(session, paneID string, pane manifest.Pane) error {
+func launchInPane(session, paneID string, pane manifest.Pane, fallbackCwd string) error {
 	if pane.Agent == "" {
 		return nil
 	}
 	pp := PanePlan{Manifest: pane, Action: Resurrect, Fresh: !strategy.SessionOnDisk(pane.Agent, pane.SID, pane.Env)}
-	command := strategy.LaunchCmdline(pane.Argv, pane.Cmdline, pane.Agent, resumeArgsFor(pp))
-	if _, err := herdr.Run(append(herdr.SessionScope(session), "pane", "run", paneID, command)...); err != nil {
+	argv, err := strategy.LaunchArgv(pane.Argv, pane.Cmdline, pane.Agent, resumeArgsFor(pp))
+	if err != nil {
+		return err
+	}
+	cwd := pane.Cwd
+	if cwd == "" {
+		cwd = fallbackCwd
+	}
+	prepared, err := launch.Prepare(argv, cwd, strategy.ReplayEnv(pane.Env))
+	if err != nil {
+		return fmt.Errorf("prepare launch: %w", err)
+	}
+	if _, err := herdr.Run(append(herdr.SessionScope(session), "pane", "run", paneID, prepared.Command)...); err != nil {
+		prepared.Cleanup()
 		return fmt.Errorf("run: %w", err)
 	}
 	if err := waitForAgent(session, paneID); err != nil {

@@ -1,5 +1,5 @@
-#!/usr/bin/env bash
-set -euo pipefail
+#!/bin/sh
+set -eu
 
 herdr_bin="${HERDR_BIN_PATH:-herdr}"
 exec "$herdr_bin" plugin pane open \

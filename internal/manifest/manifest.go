@@ -101,7 +101,7 @@ type Pane struct {
 	// foreground process was identifiable. An idle shell has Shell == false;
 	// use planner.ReusableShellPane before launching into a live pane.
 	Shell bool              `json:"shell,omitempty"`
-	Env   map[string]string `json:"env,omitempty"` // faithful live env (secrets; 0600)
+	Env   map[string]string `json:"env,omitempty"` // captured launch env (secrets; 0600)
 }
 
 // DefaultRoot is the canonical archive tree, independent of entrypoint
