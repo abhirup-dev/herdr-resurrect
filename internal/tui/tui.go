@@ -322,10 +322,6 @@ func (m *model) loadSessions() error {
 		}
 		sess = append(sess, capture.SessionInfo{Name: e.Name()})
 	}
-	currentSession := invokingSessionName()
-	sort.SliceStable(sess, func(i, j int) bool {
-		return sess[i].Name == currentSession && sess[j].Name != currentSession
-	})
 	m.sessions = nil
 	now := time.Now()
 	for i := range sess {
@@ -537,9 +533,8 @@ func captureSessionsCmd(sessions []string, name string, paneIDs []string) tea.Cm
 // ---- list sync ---------------------------------------------------------
 
 type sessionItem struct {
-	row     sessionRow
-	width   int
-	current bool
+	row   sessionRow
+	width int
 }
 
 func (i sessionItem) Title() string {
@@ -550,11 +545,7 @@ func (i sessionItem) Title() string {
 	case i.row.running:
 		badge = styOK.Render("running")
 	}
-	name := i.row.name
-	if i.current {
-		name = styTitle.Render("CURRENT SESSION") + styDim.Render(" · ") + name
-	}
-	return fmt.Sprintf("%s  %s", name, badge)
+	return fmt.Sprintf("%s  %s", i.row.name, badge)
 }
 func (i sessionItem) Description() string {
 	return sessionActivityDescription(i.row, i.width)
@@ -614,9 +605,8 @@ func (m *model) syncSessionList() {
 	width := m.sessList.Width()
 	m.sessList.SetDelegate(newSessionDelegate(sessionRowsWrap(m.sessions, width)))
 	items := make([]list.Item, 0, len(m.sessions))
-	currentSession := invokingSessionName()
 	for _, s := range m.sessions {
-		items = append(items, sessionItem{row: s, width: width, current: s.name == currentSession})
+		items = append(items, sessionItem{row: s, width: width})
 	}
 	m.sessList.SetItems(items)
 }
@@ -1473,7 +1463,44 @@ func (m *model) title() string {
 	}
 }
 
+func (m *model) currentSessionBanner() string {
+	name := invokingSessionName()
+	if name == "" {
+		return ""
+	}
+	status := styWarn.Render("stopped")
+	var row *sessionRow
+	for i := range m.sessions {
+		if m.sessions[i].name == name {
+			row = &m.sessions[i]
+			if row.running {
+				status = styOK.Render("running")
+			}
+			break
+		}
+	}
+	metadata := []string{}
+	if workspace := strings.TrimSpace(os.Getenv("HERDR_WORKSPACE_ID")); workspace != "" {
+		metadata = append(metadata, "workspace "+workspace)
+	}
+	if row != nil {
+		metadata = append(metadata, fmt.Sprintf("%d %s", len(row.snaps), plural(len(row.snaps), "snapshot")))
+		if !row.activity.LatestFullAt.IsZero() {
+			metadata = append(metadata, "full snapshot "+relTime(row.activity.LatestFullAt.Local()))
+		}
+	}
+	header := styTitle.Render("CURRENT SESSION") + styDim.Render(" · ") + name + "  " + status +
+		styDim.Render("  [Press Shift-R to restart current session]")
+	if len(metadata) == 0 {
+		return header
+	}
+	return header + "\n" + styDim.Render(strings.Join(metadata, "  · "))
+}
+
 func (m *model) banner() string {
+	if m.mode == viewSessions && m.confirm == "" {
+		return m.currentSessionBanner()
+	}
 	if m.confirm != "" || m.mode != viewPlan {
 		return ""
 	}
@@ -1721,7 +1748,7 @@ func (m *model) Update(msg tea.Msg) (tea.Model, tea.Cmd) {
 		if h < 1 {
 			h = 1
 		}
-		m.sessList.SetSize(w, h)
+		m.sessList.SetSize(w, max(1, h-3))
 		m.snapList.SetSize(w, h)
 		m.planList.SetSize(w, h)
 		m.syncSessionList()

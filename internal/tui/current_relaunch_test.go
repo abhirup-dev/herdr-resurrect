@@ -3,9 +3,11 @@ package tui
 import (
 	"strings"
 	"testing"
+	"time"
 
 	"github.com/charmbracelet/x/ansi"
 
+	"github.com/abhirup-dev/herdr-resurrect/internal/activity"
 	"github.com/abhirup-dev/herdr-resurrect/internal/manifest"
 )
 
@@ -33,9 +35,20 @@ func TestReviewCurrentRelaunchRequiresInvokingPane(t *testing.T) {
 	}
 }
 
-func TestCurrentSessionTitleIsPinnedLabel(t *testing.T) {
-	got := ansi.Strip(sessionItem{row: sessionRow{name: "personal", running: true}, current: true}.Title())
-	if !strings.Contains(got, "CURRENT SESSION · personal") {
-		t.Fatalf("title = %q", got)
+func TestCurrentSessionBannerIsSeparateFromPicker(t *testing.T) {
+	t.Setenv("HERDR_SOCKET_PATH", "/tmp/sessions/personal/herdr.sock")
+	t.Setenv("HERDR_WORKSPACE_ID", "w1")
+	m := &model{sessions: []sessionRow{{
+		name: "personal", running: true, snaps: []string{"one", "two"},
+		activity: activity.Summary{LatestFullAt: time.Now()},
+	}}}
+	got := ansi.Strip(m.currentSessionBanner())
+	for _, want := range []string{
+		"CURRENT SESSION · personal", "workspace w1", "2 snapshots",
+		"[Press Shift-R to restart current session]",
+	} {
+		if !strings.Contains(got, want) {
+			t.Fatalf("banner %q omitted %q", got, want)
+		}
 	}
 }

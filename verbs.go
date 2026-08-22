@@ -69,6 +69,46 @@ func cmdCapture(args []string) int {
 	return 0
 }
 
+func cmdRestartCurrent(args []string) int {
+	fs := flag.NewFlagSet("restart-current", flag.ContinueOnError)
+	session := fs.String("session", "", "Herdr session name")
+	paneID := fs.String("pane", "", "current agent pane ID")
+	fresh := fs.Bool("fresh", false, "start a new native Claude session")
+	yes := fs.Bool("yes", false, "perform the restart")
+	if err := fs.Parse(args); err != nil {
+		return 2
+	}
+	if *session == "" || *paneID == "" {
+		fmt.Fprintln(os.Stderr, "restart-current: --session and --pane are required")
+		return 2
+	}
+	pane, err := resume.CurrentPane(*session, *paneID)
+	if err != nil {
+		fmt.Fprintf(os.Stderr, "restart-current: %v\n", err)
+		return 1
+	}
+	mode := "resume"
+	if *fresh {
+		mode = "fresh"
+	}
+	fmt.Printf("restart current %s agent in %s (%s)\n", pane.Agent, *paneID, mode)
+	if !*yes {
+		fmt.Println("dry run; pass --yes to exit and restart the agent")
+		return 0
+	}
+	if *fresh {
+		err = resume.RestartCurrentPaneFresh(*session, *paneID, pane)
+	} else {
+		err = resume.RelaunchCurrentPane(*session, *paneID, pane)
+	}
+	if err != nil {
+		fmt.Fprintf(os.Stderr, "restart-current: %v\n", err)
+		return 1
+	}
+	fmt.Println("current agent restarted")
+	return 0
+}
+
 func or(s, fallback string) string {
 	if s == "" {
 		return fallback

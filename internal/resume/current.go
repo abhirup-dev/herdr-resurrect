@@ -2,6 +2,7 @@ package resume
 
 import (
 	"fmt"
+	"strings"
 	"time"
 
 	"github.com/abhirup-dev/herdr-resurrect/internal/capture"
@@ -39,6 +40,16 @@ func CurrentPane(session, paneID string) (manifest.Pane, error) {
 // limited to Claude until every supported agent has a native, non-destructive
 // exit command.
 func RelaunchCurrentPane(session, paneID string, expected manifest.Pane) error {
+	return relaunchCurrentPane(session, paneID, expected, false)
+}
+
+// RestartCurrentPaneFresh starts a new Claude session in the same pane while
+// retaining the current agent's non-resume launch arguments and CWD.
+func RestartCurrentPaneFresh(session, paneID string, expected manifest.Pane) error {
+	return relaunchCurrentPane(session, paneID, expected, true)
+}
+
+func relaunchCurrentPane(session, paneID string, expected manifest.Pane, fresh bool) error {
 	current, err := CurrentPane(session, paneID)
 	if err != nil {
 		return err
@@ -51,6 +62,10 @@ func RelaunchCurrentPane(session, paneID string, expected manifest.Pane) error {
 	}
 	if current.Agent != "claude" {
 		return fmt.Errorf("current-agent relaunch supports Claude only; %s has no safe exit command", current.Agent)
+	}
+	if fresh {
+		current.SID = ""
+		current.Argv = freshClaudeArgv(current.Argv)
 	}
 	if _, err := herdr.Run(append(herdr.SessionScope(session), "pane", "send-text", paneID, "/exit")...); err != nil {
 		return fmt.Errorf("request agent exit: %w", err)
@@ -69,6 +84,23 @@ func RelaunchCurrentPane(session, paneID string, expected manifest.Pane) error {
 
 func settledAgent(state string) bool {
 	return state == "idle" || state == "done"
+}
+
+func freshClaudeArgv(argv []string) []string {
+	result := make([]string, 0, len(argv))
+	for i := 0; i < len(argv); i++ {
+		switch argv[i] {
+		case "--resume":
+			i++
+			continue
+		default:
+			if strings.HasPrefix(argv[i], "--resume=") {
+				continue
+			}
+			result = append(result, argv[i])
+		}
+	}
+	return result
 }
 
 func waitForIdleShell(session, paneID string) error {

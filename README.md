@@ -105,7 +105,7 @@ The browser provides:
 - live capture selection;
 - capture-and-stop with exact snapshot reuse and forced recapture.
 
-Navigation is vim-style: `j/k`, `l` or Enter, `h`, `q`, Space, and `p`. Footers remain pinned while long views scroll.
+Navigation is vim-style: `j/k`, `l` or Enter, `h`, `q`, Space, and `p`. At Level 1, the current-session banner identifies the invoking session and workspace; `Shift-R` opens a confirmation before relaunching its current Claude agent. Footers remain pinned while long views scroll.
 
 ## Plugin
 

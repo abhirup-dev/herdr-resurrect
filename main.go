@@ -27,6 +27,7 @@ usage:
   herdr-resurrect unpark   --from <manifest> [--into SESSION]  recreate workspace + relaunch
   herdr-resurrect status   [--all]                             audit live vs manifests
   herdr-resurrect browse                                       snapshot picker TUI
+  herdr-resurrect restart-current --session NAME --pane ID     restart one current Claude pane
   herdr-resurrect action   <id>                                plugin action entrypoint
 
 selectors: --workspace ID | --tab ID | --agent NAME   (partial resume)
@@ -52,6 +53,8 @@ func main() {
 		code = cmdUnpark(os.Args[2:])
 	case "status":
 		code = notImplemented("status")
+	case "restart-current":
+		code = cmdRestartCurrent(os.Args[2:])
 	case "browse":
 		options := tui.Options{}
 		for _, arg := range os.Args[2:] {
