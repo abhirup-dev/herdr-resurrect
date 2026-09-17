@@ -87,13 +87,17 @@ func cmdRestartCurrent(args []string) int {
 		fmt.Fprintf(os.Stderr, "restart-current: %v\n", err)
 		return 1
 	}
+	if err := resume.RestartSupport(pane); err != nil {
+		fmt.Fprintf(os.Stderr, "restart-current: %v\n", err)
+		return 1
+	}
 	mode := "resume"
 	if *fresh {
 		mode = "fresh"
 	}
 	fmt.Printf("restart current %s agent in %s (%s)\n", pane.Agent, *paneID, mode)
 	if !*yes {
-		fmt.Println("dry run; pass --yes to exit and restart the agent")
+		fmt.Println("dry run; pass --yes to replace the pane and restart the agent")
 		return 0
 	}
 	if *fresh {

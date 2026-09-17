@@ -110,7 +110,35 @@ func TransientEnv(key string) bool {
 	return transientEnv(key, runtime.GOOS == "windows")
 }
 
+// durableAgentEnv lists CLAUDE_CODE_* values that configure the agent rather
+// than describing the process that happened to be running it. The blanket
+// CLAUDE_CODE_ prefix in transientEnv is deliberately fail-closed so markers
+// such as CLAUDE_CODE_CHILD_SESSION and the per-process messaging socket can
+// never cross a restore. User tuning is different: an operator who launched a
+// session with a wider auto-compact window or context budget loses that
+// setting silently if it is not replayed, and the restored agent then behaves
+// unlike the one that was captured.
+func durableAgentEnv(key string, caseInsensitive bool) bool {
+	if caseInsensitive {
+		key = strings.ToUpper(key)
+	}
+	switch key {
+	case "CLAUDE_CODE_AUTO_COMPACT_WINDOW",
+		"CLAUDE_CODE_MAX_CONTEXT_TOKENS",
+		"CLAUDE_CODE_MAX_OUTPUT_TOKENS",
+		"CLAUDE_CODE_SUBAGENT_MODEL",
+		"CLAUDE_CODE_DISABLE_ARTIFACT",
+		"CLAUDE_CODE_DISABLE_WORKFLOWS",
+		"CLAUDE_CODE_EXPERIMENTAL_AGENT_TEAMS":
+		return true
+	}
+	return false
+}
+
 func transientEnv(key string, caseInsensitive bool) bool {
+	if durableAgentEnv(key, caseInsensitive) {
+		return false
+	}
 	for _, prefix := range []string{
 		"HERDR_", "CMUX_", "CLAUDE_CODE_", "SSH_", "LC_", "XPC", "STARSHIP_", "ATUIN_", "__CF", "__MISE", "_ZO", "OSLog",
 	} {
@@ -208,15 +236,15 @@ func RelaunchCmdline(argv []string, resumeArgs []string) string {
 		return ""
 	}
 	for index, part := range parts {
-		parts[index] = shellQuote(part)
+		parts[index] = ShellQuote(part)
 	}
 	return strings.Join(parts, " ")
 }
 
-// shellQuote preserves argv boundaries when Herdr runs the restored command
+// ShellQuote preserves argv boundaries when Herdr runs the restored command
 // through an interactive shell. In particular, model aliases such as opus[1m]
 // must not be treated as zsh glob patterns.
-func shellQuote(arg string) string {
+func ShellQuote(arg string) string {
 	if arg != "" && strings.IndexFunc(arg, func(r rune) bool {
 		return !strings.ContainsRune("ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789_@%+=:,./-", r)
 	}) < 0 {
@@ -234,7 +262,7 @@ func LaunchCmdline(argv []string, cmdline, kind string, resumeArgs []string) str
 		return ""
 	}
 	for index, part := range parts {
-		parts[index] = shellQuote(part)
+		parts[index] = ShellQuote(part)
 	}
 	return strings.Join(parts, " ")
 }

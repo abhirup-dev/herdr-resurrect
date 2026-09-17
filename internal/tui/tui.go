@@ -4,6 +4,7 @@
 package tui
 
 import (
+	"encoding/json"
 	"fmt"
 	"os"
 	"os/exec"
@@ -106,6 +107,7 @@ type model struct {
 	compiled                     *planner.Plan
 	plannerCursor                int
 	plannerScroll                int
+	plannerTreeScroll            int
 	inspectTarget                workspaceTarget
 	inspectCursor                int
 	inspectScroll                int
@@ -391,6 +393,7 @@ func (m *model) loadSnaps() {
 	m.snaps = nil
 	m.targets = nil
 	m.plannerScroll = 0
+	m.plannerTreeScroll = 0
 	if m.cur == nil {
 		return
 	}
@@ -626,8 +629,58 @@ func invokingSessionName() string {
 	return ""
 }
 
+// pluginContext is the invocation context herdr injects into a plugin pane as
+// HERDR_PLUGIN_CONTEXT_JSON. Only the fields this browser needs are declared.
+type pluginContext struct {
+	WorkspaceID   string `json:"workspace_id"`
+	TabID         string `json:"tab_id"`
+	FocusedPaneID string `json:"focused_pane_id"`
+}
+
+func invokingContext() pluginContext {
+	var context pluginContext
+	raw := strings.TrimSpace(os.Getenv("HERDR_PLUGIN_CONTEXT_JSON"))
+	if raw == "" {
+		return context
+	}
+	_ = json.Unmarshal([]byte(raw), &context)
+	return context
+}
+
+// invokingPaneID resolves the pane the user was looking at when the browser
+// opened.
+//
+// Herdr does not give a plugin pane the HERDR_PANE_ID of the pane that invoked
+// it. A process running directly in a pane gets HERDR_PANE_ID; a plugin pane
+// instead gets HERDR_PLUGIN_CONTEXT_JSON, whose focused_pane_id names the pane
+// that was focused when it opened. The browser is declared with popup
+// placement, so that field is the one carrying the user's intent. Reading only
+// HERDR_PANE_ID made every restart from the keybinding fail with "requires an
+// invoking Herdr pane".
+//
+// HERDR_ACTIVE_PANE_ID is checked next because herdr uses that spelling for
+// some placements, and plain HERDR_PANE_ID last, for `herdr-resurrect browse`
+// run directly in a pane. In that final case it names the browser's own pane;
+// restarting it is refused separately by the self-restart guard in resume.
 func invokingPaneID() string {
+	if focused := strings.TrimSpace(invokingContext().FocusedPaneID); focused != "" {
+		return focused
+	}
+	if active := strings.TrimSpace(os.Getenv("HERDR_ACTIVE_PANE_ID")); active != "" {
+		return active
+	}
 	return strings.TrimSpace(os.Getenv("HERDR_PANE_ID"))
+}
+
+// invokingWorkspaceID resolves the workspace by the same precedence.
+func invokingWorkspaceID() string {
+	if workspace := strings.TrimSpace(invokingContext().WorkspaceID); workspace != "" {
+		return workspace
+	}
+	if active := strings.TrimSpace(os.Getenv("HERDR_ACTIVE_WORKSPACE_ID")); active != "" {
+		return active
+	}
+	return strings.TrimSpace(os.Getenv("HERDR_WORKSPACE_ID"))
 }
 
 func (m *model) selectInvokingSession() {
@@ -1120,7 +1173,14 @@ func (m *model) plannerView() string {
 		rendered := strings.Join(fitLines(left, available), "\n") + "\n\n" + strings.Join(fitLines(right, available), "\n")
 		return m.plannerViewport(rendered, cursorLine)
 	}
-	return m.plannerViewport(joinColumns(left, right, leftWidth, rightWidth), cursorLine)
+	// Each column is scrolled on its own offset and rendered to the same fixed
+	// height before they are joined. Scrolling the joined block instead made the
+	// picker cursor drag the plan tree with it, so moving through targets on the
+	// left silently reframed the tree on the right.
+	height := m.viewportHeight()
+	leftLines := m.scrollLines(left, cursorLine, 2, height, leftWidth, &m.plannerScroll)
+	rightLines := m.scrollLines(right, -1, 3, height, rightWidth, &m.plannerTreeScroll)
+	return joinColumns(leftLines, rightLines, leftWidth, rightWidth)
 }
 
 func topologyStyle(change planner.Change) lipgloss.Style {
@@ -1480,7 +1540,7 @@ func (m *model) currentSessionBanner() string {
 		}
 	}
 	metadata := []string{}
-	if workspace := strings.TrimSpace(os.Getenv("HERDR_WORKSPACE_ID")); workspace != "" {
+	if workspace := invokingWorkspaceID(); workspace != "" {
 		metadata = append(metadata, "workspace "+workspace)
 	}
 	if row != nil {
@@ -1490,7 +1550,7 @@ func (m *model) currentSessionBanner() string {
 		}
 	}
 	header := styTitle.Render("CURRENT SESSION") + styDim.Render(" · ") + name + "  " + status +
-		styDim.Render("  [Press Shift-R to restart current session]")
+		styDim.Render("  [Press Shift-R to restart current agent]")
 	if len(metadata) == 0 {
 		return header
 	}
@@ -1524,7 +1584,17 @@ func (m *model) banner() string {
 		selected, actionable, healthy, shells, plural(shells, "shell")))
 }
 
+// restoreHints is the two-step path to a restoration, spelled out wherever a
+// selection can be made. The keys live on different screens — R opens the
+// review, y confirms it — and naming only the first one left readers who had
+// just selected their sessions with no visible way to finish.
+func restoreHints() []hintItem {
+	return []hintItem{{"R", "review plan"}, {"\u21b3 y", "confirm restore"}}
+}
+
 func (m *model) footer() string {
+	// Modal prompts keep the single-line form: they offer two or three keys and
+	// a grid there is scaffolding around nothing.
 	if m.namingCapture {
 		if m.captureLive != nil {
 			return renderHints(hintItem{"enter", "capture"}, hintItem{"ctrl+x", "capture & stop"}, hintItem{"esc", "cancel"})
@@ -1535,61 +1605,79 @@ func (m *model) footer() string {
 		return renderHints(hintItem{"j/k", "scroll"}, hintItem{"y", "confirm restoration"}, hintItem{"esc", "cancel"})
 	}
 	if m.confirm == "relaunch-current" {
-		return renderHints(hintItem{"y", "relaunch current agent"}, hintItem{"esc", "keep agent running"})
+		if m.currentRelaunch != nil && resume.RestartSupport(*m.currentRelaunch) != nil {
+			return renderHints(hintItem{"esc", "back"})
+		}
+		return renderHints(hintItem{"y", "restart current agent"}, hintItem{"esc", "keep agent running"})
 	}
+	width := m.contentWidth()
 	if m.confirm == "archive" {
 		preview := hintItem{"p", "preview full session"}
 		if m.archivePreview {
 			preview = hintItem{"p", "collapse session"}
 		}
+		stop := hintItem{"y", "capture & stop session"}
 		if m.archivePreSaved {
-			return renderHints(preview, hintItem{"C", "capture fresh"}, hintItem{"j/k", "scroll"}, hintItem{"y", "stop captured session"}, hintItem{"esc", "keep running"})
+			stop = hintItem{"y", "stop captured session"}
 		}
-		return renderHints(preview, hintItem{"C", "capture fresh"}, hintItem{"j/k", "scroll"}, hintItem{"y", "capture & stop session"}, hintItem{"esc", "cancel"})
+		return renderHintGroups(width,
+			hintGroup{"VIEW", []hintItem{preview, {"j/k", "scroll"}}},
+			hintGroup{"CAPTURE", []hintItem{{"C", "capture fresh"}}},
+			hintGroup{"CONFIRM", []hintItem{stop, {"esc", "keep running"}}},
+		)
 	}
 	switch m.mode {
 	case viewSessions:
-		return renderHints(
-			hintItem{"enter/l", "open"}, hintItem{"j/k", "move"}, hintItem{"R", "relaunch current"}, hintItem{"c", "capture"},
-			hintItem{"C", "all sessions"}, hintItem{"x", "capture & stop"}, hintItem{"/", "filter"}, hintItem{"q", "quit"},
+		return renderHintGroups(width,
+			hintGroup{"MOVE", []hintItem{{"j/k", "move"}, {"enter/l", "open"}, {"/", "filter"}, {"q", "quit"}}},
+			hintGroup{"CAPTURE", []hintItem{{"c", "capture"}, {"C", "all sessions"}, {"x", "capture & stop"}}},
+			hintGroup{"AGENT", []hintItem{{"R", "relaunch current"}}},
 		)
 	case viewSnapshots:
-		if m.width < 100 {
-			return renderHints(
-				hintItem{"space/tab", "select"}, hintItem{"l", "inspect"}, hintItem{"c", "capture subset"},
-				hintItem{"x", "capture & stop"}, hintItem{"R", "review"}, hintItem{"backspace", "clear"}, hintItem{"h", "back"},
-			)
-		}
-		return renderHints(
-			hintItem{"space/tab", "select missing"}, hintItem{"l", "inspect subset"}, hintItem{"j/k", "move"},
-			hintItem{"c", "capture subset"}, hintItem{"C", "capture all"}, hintItem{"x", "capture & stop"},
-			hintItem{"r", "refresh"}, hintItem{"R", "review"},
-			hintItem{"backspace", "clear"}, hintItem{"h", "back"},
+		return renderHintGroups(width,
+			hintGroup{"MOVE", []hintItem{{"j/k", "move target"}, {"h", "back"}, {"r", "refresh"}}},
+			hintGroup{"SELECT", []hintItem{{"space/tab", "select missing"}, {"l", "inspect subset"}, {"backspace", "clear"}}},
+			hintGroup{"CAPTURE", []hintItem{{"c", "capture subset"}, {"C", "capture all"}, {"x", "capture & stop"}}},
+			hintGroup{"RESTORE", restoreHints()},
+			hintGroup{"PLAN TREE", []hintItem{{"J/K", "scroll plan"}}},
 		)
 	case viewInspect:
 		if m.inspectPreview {
-			return renderHints(hintItem{"j/k", "scroll"}, hintItem{"R", "review"}, hintItem{"x", "capture & stop"}, hintItem{"p", "selection"}, hintItem{"backspace", "clear"}, hintItem{"h", "keep & back"})
+			return renderHintGroups(width,
+				hintGroup{"MOVE", []hintItem{{"j/k", "scroll"}, {"h", "keep & back"}}},
+				hintGroup{"SELECT", []hintItem{{"p", "selection"}, {"backspace", "clear"}}},
+				hintGroup{"CAPTURE", []hintItem{{"x", "capture & stop"}}},
+				hintGroup{"RESTORE", restoreHints()},
+			)
 		}
-		return renderHints(
-			hintItem{"space/tab", "toggle"}, hintItem{"j/k", "move"}, hintItem{"R", "review"},
-			hintItem{"c", "capture live"}, hintItem{"x", "capture & stop"},
-			hintItem{"p", "preview"}, hintItem{"backspace", "clear"}, hintItem{"h", "keep & back"},
+		return renderHintGroups(width,
+			hintGroup{"MOVE", []hintItem{{"j/k", "move"}, {"h", "keep & back"}}},
+			hintGroup{"SELECT", []hintItem{{"space/tab", "toggle"}, {"p", "preview"}, {"backspace", "clear"}}},
+			hintGroup{"CAPTURE", []hintItem{{"c", "capture live"}, {"x", "capture & stop"}}},
+			hintGroup{"RESTORE", restoreHints()},
 		)
 	case viewCapture:
-		return renderHints(
-			hintItem{"space/tab", "toggle"}, hintItem{"j/k", "move"}, hintItem{"a", "all"},
-			hintItem{"enter", "name capture"}, hintItem{"x", "capture & stop"}, hintItem{"backspace", "clear"}, hintItem{"h", "cancel"},
+		return renderHintGroups(width,
+			hintGroup{"MOVE", []hintItem{{"j/k", "move"}, {"h", "cancel"}}},
+			hintGroup{"SELECT", []hintItem{{"space/tab", "toggle"}, {"a", "all"}, {"backspace", "clear"}}},
+			hintGroup{"CAPTURE", []hintItem{{"enter", "name capture"}, {"x", "capture & stop"}}},
 		)
 	default:
 		if m.plan == nil {
 			return renderHints(hintItem{"h", "back"}, hintItem{"r", "retry"})
 		}
 		if m.preview {
-			return renderHints(hintItem{"j/k", "move"}, hintItem{"p", "plan"}, hintItem{"y", "restore"}, hintItem{"h", "back"})
+			return renderHintGroups(width,
+				hintGroup{"MOVE", []hintItem{{"j/k", "move"}, {"h", "back"}}},
+				hintGroup{"VIEW", []hintItem{{"p", "plan"}}},
+				hintGroup{"RESTORE", []hintItem{{"y", "restore"}}},
+			)
 		}
-		return renderHints(
-			hintItem{"space/tab", "toggle"}, hintItem{"a", "all repairs"}, hintItem{"j/k", "move"},
-			hintItem{"p", "preview"}, hintItem{"y", "restore"}, hintItem{"h", "back"}, hintItem{"r", "refresh"},
+		return renderHintGroups(width,
+			hintGroup{"MOVE", []hintItem{{"j/k", "move"}, {"h", "back"}, {"r", "refresh"}}},
+			hintGroup{"SELECT", []hintItem{{"space/tab", "toggle"}, {"a", "all repairs"}}},
+			hintGroup{"VIEW", []hintItem{{"p", "preview"}}},
+			hintGroup{"RESTORE", []hintItem{{"y", "restore"}}},
 		)
 	}
 }
@@ -1604,13 +1692,21 @@ func (m *model) currentRelaunchConfirmationBody() string {
 		label = pane.Key
 	}
 	body := styTitle.Render("CURRENT AGENT") + "\n\n" +
-		icon(pane.Agent, pane.Title) + " " + label + styDim.Render(" · "+pane.Agent)
-	if settledCurrentAgent(pane.State) {
-		return body + "\n\n" + styOK.Render("Current agent is idle — relaunch is safe.") + "\n" +
-			styDim.Render("It will exit, recapture its launch state, and resume in this same pane.")
+		icon(pane.Agent, pane.Title) + " " + label + styDim.Render(" · "+agentLabelOrNone(pane.Agent))
+	if reason := resume.RestartSupport(*pane); reason != nil {
+		return body + "\n\n" + styBad.Render("Restart is not available here.") + "\n" +
+			styDim.Render(reason.Error()) + "\n\n" +
+			styDim.Render("Restart only drives agent kinds herdr can detect and control.")
 	}
-	return body + "\n\n" + styBad.Render("Current agent is "+pane.State+" — relaunch will stop it.") + "\n" +
-		styDim.Render("Confirm only if interrupting its current work is intended.")
+	detail := styDim.Render(
+		"This pane is replaced by a new one in its place, running the same\n" +
+			"command and environment in a shell that reads your current config.\n" +
+			"Scrollback in this pane is lost.")
+	if settledCurrentAgent(pane.State) {
+		return body + "\n\n" + styOK.Render("Current agent is idle — restart is safe.") + "\n" + detail
+	}
+	return body + "\n\n" + styBad.Render("Current agent is "+pane.State+" — restart will stop it.") + "\n" + detail +
+		"\n" + styDim.Render("Confirm only if interrupting its current work is intended.")
 }
 
 func settledCurrentAgent(state string) bool {
@@ -1663,7 +1759,20 @@ func (m *model) View() tea.View {
 	return view
 }
 
+// syncListHeights keeps the embedded lists inside the same body budget the
+// custom views use. The footer's height depends on the current mode, which
+// changes without a resize event, so sizing the lists only on WindowSizeMsg
+// would let them run under a taller footer and lose their last rows to
+// pinFooter.
+func (m *model) syncListHeights() {
+	width, height := m.contentWidth(), m.viewportHeight()
+	m.sessList.SetSize(width, max(1, height-3))
+	m.snapList.SetSize(width, height)
+	m.planList.SetSize(width, height)
+}
+
 func (m *model) render() string {
+	m.syncListHeights()
 	var b strings.Builder
 	b.WriteString(m.title())
 	b.WriteString("\n")
@@ -1744,13 +1853,7 @@ func (m *model) Update(msg tea.Msg) (tea.Model, tea.Cmd) {
 		return m, nil
 	case tea.WindowSizeMsg:
 		m.width, m.height = msg.Width, msg.Height
-		w, h := m.contentWidth(), msg.Height-8
-		if h < 1 {
-			h = 1
-		}
-		m.sessList.SetSize(w, max(1, h-3))
-		m.snapList.SetSize(w, h)
-		m.planList.SetSize(w, h)
+		m.syncListHeights()
 		m.syncSessionList()
 		return m, nil
 	case spinner.TickMsg:
@@ -1764,7 +1867,7 @@ func (m *model) Update(msg tea.Msg) (tea.Model, tea.Cmd) {
 		m.spinning = false
 		if msg.err != nil {
 			m.currentRelaunch = nil
-			m.note = "current-agent relaunch unavailable: " + msg.err.Error()
+			m.note = "current-agent restart unavailable: " + msg.err.Error()
 			return m, nil
 		}
 		m.currentRelaunch = &msg.pane
@@ -2013,6 +2116,12 @@ func (m *model) execCurrentRelaunch() (tea.Model, tea.Cmd) {
 		return m, nil
 	}
 	expected := *m.currentRelaunch
+	if reason := resume.RestartSupport(expected); reason != nil {
+		m.confirm = ""
+		m.currentRelaunch = nil
+		m.note = "restart unavailable: " + reason.Error()
+		return m, nil
+	}
 	m.confirm = ""
 	m.currentRelaunch = nil
 	m.spinning = true
@@ -2106,4 +2215,13 @@ func (m *model) execArchive() (tea.Model, tea.Cmd) {
 		return refreshedMsg{err: err, note: "captured and stopped " + name}
 	}
 	return m, tea.Batch(apply, m.spin.Tick)
+}
+
+// agentLabelOrNone keeps the confirmation readable for a pane herdr does not
+// recognize as an agent, where Agent is empty by definition.
+func agentLabelOrNone(agent string) string {
+	if agent == "" {
+		return "no agent"
+	}
+	return agent
 }

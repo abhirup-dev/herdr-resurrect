@@ -26,6 +26,28 @@ type Payload struct {
 	Env        map[string]string `json:"env"`
 	LaunchPath string            `json:"launch_path,omitempty"`
 	Unset      []string          `json:"unset,omitempty"`
+	// Fill replays Env only for keys the destination shell does not already
+	// define. A hot restart deliberately runs inside a freshly configured
+	// shell, so that shell's values must win; the archived environment may
+	// only supply what the shell cannot produce on its own, such as the
+	// provider variables a launcher function sets inline per invocation.
+	Fill bool `json:"fill,omitempty"`
+}
+
+// Spec describes one launch. Prepare covers the archive-driven default;
+// PrepareSpec exposes the flags a hot restart needs.
+type Spec struct {
+	Argv  []string
+	Cwd   string
+	Env   map[string]string
+	Unset []string
+	// Fill mirrors Payload.Fill.
+	Fill bool
+	// InheritLaunchPath merges this process's PATH into the destination
+	// PATH. A restored agent needs it because a foreground agent's PATH is
+	// often only its launcher runtime. A hot restart must not: the new
+	// shell just built the authoritative PATH from current configuration.
+	InheritLaunchPath bool
 }
 
 type Prepared struct {
@@ -34,13 +56,24 @@ type Prepared struct {
 }
 
 func Prepare(argv []string, cwd string, env map[string]string, unset ...string) (*Prepared, error) {
+	return PrepareSpec(Spec{
+		Argv: argv, Cwd: cwd, Env: env, Unset: unset, InheritLaunchPath: true,
+	})
+}
+
+func PrepareSpec(spec Spec) (*Prepared, error) {
+	launchPath := ""
+	if spec.InheritLaunchPath {
+		launchPath = os.Getenv("PATH")
+	}
 	payload := Payload{
 		Version:    payloadVersion,
-		Argv:       append([]string(nil), argv...),
-		Cwd:        cwd,
-		Env:        cloneEnv(env),
-		LaunchPath: os.Getenv("PATH"),
-		Unset:      append([]string(nil), unset...),
+		Argv:       append([]string(nil), spec.Argv...),
+		Cwd:        spec.Cwd,
+		Env:        cloneEnv(spec.Env),
+		LaunchPath: launchPath,
+		Unset:      append([]string(nil), spec.Unset...),
+		Fill:       spec.Fill,
 	}
 	if err := validate(payload); err != nil {
 		return nil, err
@@ -108,7 +141,7 @@ func Execute(path string) error {
 	// never revive the archived PATH.
 	fallbackExecutable, _ := exec.LookPath(payload.Argv[0])
 	base := mergeLaunchPath(os.Environ(), payload.LaunchPath)
-	environment := mergeEnvironment(base, payload.Env, payload.Unset)
+	environment := mergeEnvironment(base, payload.Env, payload.Unset, payload.Fill)
 	if err := replaceEnvironment(environment); err != nil {
 		return err
 	}
@@ -203,7 +236,7 @@ func cloneEnv(env map[string]string) map[string]string {
 	return copy
 }
 
-func mergeEnvironment(base []string, overlay map[string]string, unset []string) []string {
+func mergeEnvironment(base []string, overlay map[string]string, unset []string, fill bool) []string {
 	values := map[string]string{}
 	spellings := map[string]string{}
 	for _, entry := range base {
@@ -223,6 +256,9 @@ func mergeEnvironment(base []string, overlay map[string]string, unset []string) 
 	for key, value := range overlay {
 		normalized := environmentKey(key)
 		if normalized == environmentKey("PATH") {
+			continue
+		}
+		if _, defined := values[normalized]; fill && defined {
 			continue
 		}
 		values[normalized] = value

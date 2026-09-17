@@ -131,3 +131,60 @@ func TestProviderLabelNeverDisplaysURLCredentials(t *testing.T) {
 		t.Fatalf("ProviderLabel() = %q, want proxy.example", got)
 	}
 }
+
+// CLAUDE_CODE_CHILD_SESSION marks a Claude process as a child whose transcript
+// is deliberately not persisted. It describes the source process's parentage,
+// which a restarted agent does not inherit, and replaying it would produce a
+// session that cannot be resumed next time. The broad CLAUDE_CODE_ prefix
+// covers it today; this pins the guarantee against a narrowing of that rule.
+func TestReplayEnvDropsTheChildSessionMarker(t *testing.T) {
+	for _, key := range []string{
+		"CLAUDE_CODE_CHILD_SESSION",
+		"CLAUDE_CODE_FORCE_SESSION_PERSISTENCE",
+		"CLAUDE_CODE_ENTRYPOINT",
+	} {
+		if !TransientEnv(key) {
+			t.Errorf("TransientEnv(%q) = false; a restart would inherit source-process session state", key)
+		}
+		if _, ok := ReplayEnv(map[string]string{key: "1"})[key]; ok {
+			t.Errorf("ReplayEnv retained %q", key)
+		}
+	}
+}
+
+func TestReplayEnvKeepsDurableAgentTuning(t *testing.T) {
+	captured := map[string]string{
+		"CLAUDE_CODE_AUTO_COMPACT_WINDOW":      "500000",
+		"CLAUDE_CODE_MAX_CONTEXT_TOKENS":       "500000",
+		"CLAUDE_CODE_MAX_OUTPUT_TOKENS":        "64000",
+		"CLAUDE_CODE_SUBAGENT_MODEL":           "claude-sonnet-5",
+		"CLAUDE_CODE_DISABLE_ARTIFACT":         "1",
+		"CLAUDE_CODE_DISABLE_WORKFLOWS":        "1",
+		"CLAUDE_CODE_EXPERIMENTAL_AGENT_TEAMS": "1",
+	}
+	got := ReplayEnv(captured)
+	for key, want := range captured {
+		if got[key] != want {
+			t.Errorf("ReplayEnv()[%q] = %q, want %q preserved across restore", key, got[key], want)
+		}
+	}
+}
+
+func TestReplayEnvStillDropsProcessScopedClaudeCodeState(t *testing.T) {
+	captured := map[string]string{
+		"CLAUDE_CODE_CHILD_SESSION":        "1",
+		"CLAUDE_CODE_SESSION_ID":           "6014dc2b-cdcc-4d90-93e9-1d16562ee4ca",
+		"CLAUDE_CODE_ENTRYPOINT":           "cli",
+		"CLAUDE_CODE_EXECPATH":             "/opt/homebrew/bin/claude",
+		"CLAUDE_CODE_MESSAGING_SOCKET":     "/var/folders/x/T/claude-messaging.sock",
+		"CLAUDE_CODE_MESSAGING_TOKEN":      "dummy-token",
+		"CLAUDE_CODE_REMOTE_SETTINGS_PATH": "/tmp/stale-managed-settings.json",
+		"CLAUDE_CODE_SOME_FUTURE_MARKER":   "unknown",
+	}
+	got := ReplayEnv(captured)
+	for key := range captured {
+		if _, ok := got[key]; ok {
+			t.Errorf("ReplayEnv() replayed process-scoped %q", key)
+		}
+	}
+}

@@ -230,6 +230,12 @@ func (m *model) handleSnapshotKey(msg tea.KeyMsg) keyResult {
 			m.inspectCursor = firstFocusableNode(inspectNodes(target, m.live))
 			m.note = ""
 		}
+	case "J":
+		// The plan tree scrolls on its own offset, so a plan taller than the
+		// frame stays reachable now that j/k no longer drag it along.
+		m.plannerTreeScroll++
+	case "K":
+		m.plannerTreeScroll = max(0, m.plannerTreeScroll-1)
 	case "R":
 		m.reviewRestoration()
 	case "r":

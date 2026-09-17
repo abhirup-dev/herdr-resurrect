@@ -26,13 +26,14 @@ else
   cat >>"$config" <<'EOF'
 
 # herdr-resurrect: session capture and additive restoration planner.
+# Not prefix+shift+r: herdr reserves that for the built-in reload_config.
 [[keys.command]]
-key = "prefix+shift+r"
+key = "prefix+shift+q"
 type = "plugin_action"
 command = "herdr-resurrect.open-browser"
 description = "open Herdr Resurrect"
 EOF
-  printf 'Installed prefix+R Herdr Resurrect keybinding in %s\n' "$config"
+  printf 'Installed prefix+Shift+Q Herdr Resurrect keybinding in %s\n' "$config"
 fi
 
 if grep -Fq 'command = "herdr-resurrect.stop-current"' "$config"; then
