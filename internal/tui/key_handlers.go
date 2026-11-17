@@ -229,6 +229,7 @@ func (m *model) handleSnapshotKey(msg tea.KeyMsg) keyResult {
 			m.mode = viewInspect
 			m.inspectCursor = firstFocusableNode(inspectNodes(target, m.live))
 			m.note = ""
+			m.explainAllCapturedPanesLive()
 		}
 	case "J":
 		// The plan tree scrolls on its own offset, so a plan taller than the
@@ -281,10 +282,17 @@ func (m *model) handleInspectKey(msg tea.KeyMsg) keyResult {
 		m.compileRestorationPlan()
 		m.note = ""
 	case "j", "down":
-		m.inspectCursor = moveInspectCursor(nodes, m.inspectCursor, 1)
+		if !m.explainAllCapturedPanesLive() {
+			m.inspectCursor = moveInspectCursor(nodes, m.inspectCursor, 1)
+		}
 	case "k", "up":
-		m.inspectCursor = moveInspectCursor(nodes, m.inspectCursor, -1)
+		if !m.explainAllCapturedPanesLive() {
+			m.inspectCursor = moveInspectCursor(nodes, m.inspectCursor, -1)
+		}
 	case "space", " ", "tab":
+		if m.explainAllCapturedPanesLive() {
+			break
+		}
 		if m.inspectCursor >= 0 && m.inspectCursor < len(nodes) && nodes[m.inspectCursor].focusable {
 			selection, ok := m.workspacePlan[m.inspectTarget.key]
 			if !ok || selection.selected == nil {
@@ -308,6 +316,13 @@ func (m *model) handleInspectKey(msg tea.KeyMsg) keyResult {
 			m.workspacePlan[m.inspectTarget.key] = selection
 			m.compileRestorationPlan()
 		}
+	case "a":
+		if m.explainAllCapturedPanesLive() {
+			break
+		}
+		m.workspacePlan[m.inspectTarget.key] = selectWholeTarget(m.inspectTarget, m.live)
+		m.compileRestorationPlan()
+		m.note = ""
 	case "p":
 		m.inspectPreview = !m.inspectPreview
 		m.inspectScroll = 0

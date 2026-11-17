@@ -33,7 +33,8 @@ make install
 
 This builds `herdr-resurrect`, installs it to `~/.local/bin`, links the checkout as a local Herdr plugin, and installs these bindings once:
 
-- `prefix + R` — open the archive and restoration planner
+- `prefix + Shift-Q` — open the archive and restoration planner
+  (`prefix + Shift-R` is unavailable: herdr reserves it for the built-in `reload_config`.)
 - `prefix + Alt-Q` — capture and stop the current session
 
 Use `make help` for separate build, check, CLI, plugin, and keybinding targets. `PREFIX`, `BINDIR`, `GO`, `HERDR`, and `HERDR_CONFIG_PATH` are overridable.
@@ -105,7 +106,7 @@ The browser provides:
 - live capture selection;
 - capture-and-stop with exact snapshot reuse and forced recapture.
 
-Navigation is vim-style: `j/k`, `l` or Enter, `h`, `q`, Space, and `p`. At Level 1, the current-session banner identifies the invoking session and workspace; `Shift-R` opens a confirmation before relaunching its current Claude agent. Footers remain pinned while long views scroll.
+Navigation is vim-style: `j/k`, `l` or Enter, `h`, `q`, Space, and `p`. At Level 1, the current-session banner identifies the invoking session and workspace; `Shift-R` opens a confirmation before restarting its current agent. That restart replaces the pane rather than asking the agent to quit, so it works for every agent kind rather than only those with a known exit command, and the replacement runs in a new shell that has read your current shell configuration. Footers remain pinned while long views scroll, and cluster every binding into labelled grids that wrap onto more rows on a narrow terminal rather than hiding keys. In the two-column planner the picker and the restoration tree scroll independently: `j/k` move the picker, `J/K` scroll the tree.
 
 ## Plugin
 

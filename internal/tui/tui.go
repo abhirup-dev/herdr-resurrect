@@ -796,6 +796,21 @@ func selectedPaneCount(selection workspaceSelection, live *manifest.Snapshot) (s
 		planner.Analyze(selection.target.workspace, live), targetAllowed(selection.target))
 }
 
+const nothingToResurrectNote = "Nothing to resurrect — all captured panes are already live."
+
+func (m *model) explainAllCapturedPanesLive() bool {
+	selection, ok := m.workspacePlan[m.inspectTarget.key]
+	if !ok {
+		selection = workspaceSelection{target: m.inspectTarget, selected: planner.Selection{}}
+	}
+	_, total, liveCount := selectedPaneCount(selection, m.live)
+	if total != 0 || liveCount == 0 {
+		return false
+	}
+	m.note = nothingToResurrectNote
+	return true
+}
+
 func selectWholeTarget(target workspaceTarget, live *manifest.Snapshot) workspaceSelection {
 	states := planner.Analyze(target.workspace, live)
 	return workspaceSelection{target: target, selected: planner.SelectRestorableWithin(target.workspace, states, targetAllowed(target))}
@@ -1652,7 +1667,7 @@ func (m *model) footer() string {
 		}
 		return renderHintGroups(width,
 			hintGroup{"MOVE", []hintItem{{"j/k", "move"}, {"h", "keep & back"}}},
-			hintGroup{"SELECT", []hintItem{{"space/tab", "toggle"}, {"p", "preview"}, {"backspace", "clear"}}},
+			hintGroup{"SELECT", []hintItem{{"space/tab", "toggle"}, {"a", "all missing"}, {"p", "preview"}, {"backspace", "clear"}}},
 			hintGroup{"CAPTURE", []hintItem{{"c", "capture live"}, {"x", "capture & stop"}}},
 			hintGroup{"RESTORE", restoreHints()},
 		)
@@ -1827,9 +1842,16 @@ func (m *model) render() string {
 	}
 	if m.note != "" {
 		b.WriteString("\n\n")
-		b.WriteString(styWarn.Render(m.note))
+		b.WriteString(renderNote(m.note))
 	}
 	return m.pinFooter(strings.TrimRight(b.String(), "\n"), m.footer())
+}
+
+func renderNote(note string) string {
+	if note == nothingToResurrectNote {
+		return styBad.Render(note)
+	}
+	return styWarn.Render(note)
 }
 
 func (m *model) pinFooter(body, footer string) string {

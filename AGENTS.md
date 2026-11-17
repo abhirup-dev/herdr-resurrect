@@ -68,9 +68,94 @@ Capture takes argv, CWD, occupancy, and agent identity from Herdr's structured A
 - Any changed replayable value is drift, not only provider-prefixed values.
 - Never replay cmux's temporary `NODE_OPTIONS` preload.
 - Preserve structured launcher argv and avoid appending duplicate resume fragments.
-- Restoration writes a private, short-lived launch payload and execs argv directly. Do not put payload contents or environment values in Herdr CLI arguments, errors, tests, or logs.
-- Aliases and shell functions are not serialized; capture records the resolved foreground process they launched. Restore must not require the original shell startup files.
-- A zero-turn agent may have no durable session file; relaunch fresh rather than passing a dead resume ID.
+
+### Restarting the current pane
+
+`resume.RelaunchCurrentPane` / `RestartCurrentPaneFresh` replace one live agent
+pane with an equivalent pane. This is the only path that closes a pane, and it
+does not breach the additive invariant: the target is the caller's own pane,
+explicitly confirmed.
+
+Herdr exposes no primitive that ends a foreground process in place — the pane
+surface offers close, split, and input, and the agent surface offers no stop at
+all. Typing an exit command was the previous approach and is not acceptable:
+the command differs per agent, depends on that agent's keybindings, and does
+nothing at all on a harness that does not implement it. That is what limited
+the verb to Claude.
+
+- **Split before closing.** The replacement takes half the original rectangle,
+  and closing the original collapses the split so the replacement inherits the
+  whole of it. Closing first would take the tab, and possibly the workspace,
+  down with the pane's last occupant. Verified live against a sole-pane tab.
+- Refuse when `HERDR_PANE_ID` equals the target: closing the pane this process
+  runs in kills the restart midway.
+- The manifest comes from `CurrentPane`, an in-memory capture of the running
+  process, never from an archive.
+- The replacement pane's shell is new, so configuration edited since the
+  original pane was created takes effect without any shell-invocation trickery.
+- Environment merge is fill-only (`launch.Spec.Fill`): the captured process
+  environment wins, and the new shell supplies only keys the process never had.
+  A launcher function that sets provider variables inline per invocation leaves
+  them nowhere but the process, and re-running that function is precisely the
+  alias dependency this project avoids. `InheritLaunchPath` is off; the new
+  shell already rebuilt `PATH`.
+
+`resume.RestartSupport` is the single predicate for whether a pane can be
+restarted; the CLI verb and the TUI confirmation both consult it so they cannot
+disagree. Herdr populates `Pane.Agent` only for the kinds it detects and
+controls, so a non-empty `Agent` *is* the "herdr-supported agent" test — derive
+it that way rather than from a local kind list, which would drift as herdr adds
+kinds. `CurrentPane` therefore returns a pane with no agent instead of
+rejecting it, so the caller can explain the refusal.
+
+A plugin pane does not receive `HERDR_PANE_ID` for the pane that invoked it.
+Herdr passes `HERDR_PLUGIN_CONTEXT_JSON`, whose `focused_pane_id`,
+`workspace_id`, and `tab_id` describe the invocation. The browser uses popup
+placement, so `invokingPaneID` must read that context first; reading only
+`HERDR_PANE_ID` made every keybinding-triggered restart fail with "requires an
+invoking Herdr pane". Verify this against a real popup rather than by reading
+strings out of the herdr binary: `HERDR_ACTIVE_PANE_ID` exists there but is not
+what a popup actually receives.
+
+Say "agent", not "session", in restart copy. Both a herdr session (`work`,
+`personal`) and an agent's own conversation are sessions, and the banner means
+the latter.
+
+Resuming the native session is agent-specific and must stay fail-safe:
+
+- `strategy.ResumeArgs` holds the per-kind spelling (`--resume`, `--session`,
+  a bare `resume` subcommand, `--resume=`). Restart refuses rather than
+  silently discarding a conversation when a kind has no known spelling.
+- `strategy.SessionOnDisk` decides whether that session actually exists. Herdr
+  reports an `agent_session` as soon as it detects an agent, but an agent that
+  has never been interacted with has written no transcript, and a stale value
+  from a previous occupant can survive in pane metadata. Verified live: a pi
+  pane advertised a session path that did not exist, and correctly relaunched
+  as bare `pi` with no resume fragment.
+- `freshArgv` strips the resume fragment by locating the session identity
+  itself rather than matching a flag, so `--fresh` does not depend on that
+  per-kind table being complete.
+- Claude skips writing a transcript when `CLAUDE_CODE_CHILD_SESSION` is set,
+  unless `CLAUDE_CODE_FORCE_SESSION_PERSISTENCE` overrides it. That marker
+  describes the source process's parentage, so it must never be replayed: a
+  restarted agent that inherited it would leave nothing to resume next time.
+  The `CLAUDE_CODE_` prefix in `transientEnv` covers this; do not narrow that
+  rule without keeping the marker excluded.
+- The blanket prefix was too wide on its own: it also discarded durable user
+  tuning such as `CLAUDE_CODE_AUTO_COMPACT_WINDOW` and
+  `CLAUDE_CODE_MAX_CONTEXT_TOKENS`, so a session launched with a wider context
+  budget came back with the default and behaved unlike the one captured.
+  `durableAgentEnv` is an explicit allow-list of configuration keys layered in
+  front of the prefix. Extend that list when a new setting is user-chosen and
+  outlives the process; leave anything that names the running process, its
+  parentage, its socket, or a temp path to the prefix, which stays fail-closed
+  for keys nobody has classified yet.
+
+When verifying a restart live, interact with the agent first. Herdr reports an
+`agent_session` as soon as it detects an agent, but an untouched agent has
+written no transcript, so a restart correctly launches it fresh and proves
+nothing about resume. Prompt it once, confirm the transcript file exists, then
+restart and assert the reply is still on screen.
 
 ## Talking to Herdr
 
@@ -111,5 +196,27 @@ ctrl+c → naming input → active list filter → confirmation → mode handler
 A handled mode key shadows global behavior. Preserve intentional case distinctions such as `r`, `R`, and `C`. `viewPlan` is unreachable legacy and remains explicitly marked.
 
 Navigation is vim-style: `j/k`, `l` or Enter, `h`, `q`, Space, and `p`. Long custom views use the shared Bubbles viewport and a pinned footer. Use `tools/keyecho` to inspect actual key messages instead of guessing.
+
+Two-column views scroll their columns independently. `scrollLines` returns a
+block of exactly the height it was asked for, so the columns can be joined
+without the divider drifting, and a column passed a negative `cursorLine`
+answers only to its own offset. Scrolling the joined block instead made the
+planner's picker cursor drag the restoration tree with it, so moving between
+targets silently reframed the plan. A decoupled pane needs its own key or it
+becomes unreachable: `J`/`K` scroll the planner tree.
+
+Footers cluster their bindings into vertical grids by action — move, select,
+capture, restore — via `renderHintGroups`, and narrowing only wraps groups onto
+more rows. Never drop a binding to fit; the earlier shortened-below-a-width
+footer hid the very key the reader was looking for. Modal prompts offering two
+or three keys keep the single-line `renderHints` form. Name the restore path in
+full wherever a selection is possible: `R` opens the review and `y` confirms it
+one screen later, and naming only `R` left readers with no visible way to
+finish.
+
+The footer's height varies with the mode, and `pinFooter` truncates whatever
+body it is handed. `viewportHeight` and `syncListHeights` therefore subtract the
+live footer height; sizing a body on `WindowSizeMsg` alone loses its last rows
+under a taller footer.
 
 Inline logos use kitty graphics outside Herdr. Inside Herdr, fall back to glyphs unless a future host forwards graphics; `HERDR_RESURRECT_FORCE_IMAGES=1` is the test override.
